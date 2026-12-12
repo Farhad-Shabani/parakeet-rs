@@ -182,6 +182,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aria-parakeet"
+version = "0.1.0"
+dependencies = [
+ "burn",
+ "burn-store",
+ "eyre",
+ "hound",
+ "ndarray 0.17.2",
+ "ort",
+ "realfft",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "aristo"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5071,22 +5087,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e6eb142958d64335fb0e345c5b9ead2ecd6fc438c307e9d7d3c4fd428dbaf12"
 dependencies = [
  "libm",
-]
-
-[[package]]
-name = "parakeet-rs"
-version = "0.5.0"
-dependencies = [
- "burn",
- "burn-store",
- "eyre",
- "hound",
- "ndarray 0.17.2",
- "ort",
- "realfft",
- "serde",
- "serde_json",
- "tokenizers",
 ]
 
 [[package]]

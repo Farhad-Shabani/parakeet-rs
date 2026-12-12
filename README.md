@@ -1,3 +1,8 @@
+> **aria-parakeet** is a fork of [parakeet-rs](https://github.com/altunenes/parakeet-rs) with changes specific to [Aria](https://github.com/Farhad-Shabani/aria).
+> A separate release on crates.io lets Aria’s published libraries use those changes.
+>
+> For your own project, start with the original [parakeet-rs crate](https://crates.io/crates/parakeet-rs).
+
 # parakeet-rs
 [![Rust](https://github.com/altunenes/parakeet-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/altunenes/parakeet-rs/actions/workflows/rust.yml)
 [![crates.io](https://img.shields.io/crates/v/parakeet-rs.svg)](https://crates.io/crates/parakeet-rs)

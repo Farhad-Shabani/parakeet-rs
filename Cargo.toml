@@ -1,10 +1,10 @@
 [package]
-name = "parakeet-rs"
-version = "0.5.0"
+name = "aria-parakeet"
+version = "0.1.0"
 edition = "2024"
 authors = ["altunenes"]
-description = "Fast ASR & Speaker Diarization with NVIDIA Parakeet via ONNX"
-repository = "https://github.com/altunenes/parakeet-rs"
+description = "Aria's fork of parakeet-rs, published only for Aria's crates. Use parakeet-rs instead."
+repository = "https://github.com/Farhad-Shabani/parakeet-rs"
 license = "MIT OR Apache-2.0"
 keywords = ["speech-recognition", "asr", "parakeet", "onnx", "nvidia"]
 categories = ["multimedia::audio", "science"]
