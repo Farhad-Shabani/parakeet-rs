@@ -30,6 +30,7 @@ pub struct ParakeetTDTModel {
     speaker_targets: Option<(Vec<f32>, Vec<f32>)>,
     /// The hotwords and their alpha, see [`ParakeetTDT::set_hotwords`](crate::ParakeetTDT).
     hotwords: Option<(Hotwords, f32)>,
+    suppressed: Vec<bool>,
 }
 
 /// The encoder graph, on whichever backend its execution configuration selects.
@@ -142,6 +143,7 @@ impl ParakeetTDTModel {
             config,
             speaker_targets: None,
             hotwords: None,
+            suppressed: Vec::new(),
         })
     }
 
@@ -152,6 +154,19 @@ impl ParakeetTDTModel {
 
     pub fn set_hotwords(&mut self, hotwords: Option<(Hotwords, f32)>) {
         self.hotwords = hotwords;
+    }
+
+    pub(crate) fn set_suppressed(&mut self, mut suppressed: Vec<bool>) {
+        if let Some(blank) = self.config.vocab_size.checked_sub(1)
+            && let Some(slot) = suppressed.get_mut(blank)
+        {
+            *slot = false;
+        }
+        self.suppressed = if suppressed.contains(&true) {
+            suppressed
+        } else {
+            Vec::new()
+        };
     }
 
     /// Multitalker TDT: whether no targets runs the plain base model.
@@ -328,12 +343,11 @@ impl ParakeetTDTModel {
                 let (_, logits_data) = outputs["outputs"]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| Error::Model(format!("Failed to extract logits: {e}")))?;
-                let (token_id, duration_step) = pick(logits_data, vocab_size);
-                let token_id = boost(
-                    self.hotwords.as_ref(),
+                let (token_id, duration_step) = choose(
                     logits_data,
-                    token_id,
-                    blank_id,
+                    vocab_size,
+                    &self.suppressed,
+                    self.hotwords.as_ref(),
                     hotword_state,
                 );
 
@@ -365,12 +379,11 @@ impl ParakeetTDTModel {
             #[cfg(feature = "burn")]
             DecoderJoint::Burn(decoder) => {
                 let step = decoder.step(frame.view(), last_token, state_h, state_c)?;
-                let (token_id, duration_step) = pick(&step.logits, vocab_size);
-                let token_id = boost(
-                    self.hotwords.as_ref(),
+                let (token_id, duration_step) = choose(
                     &step.logits,
-                    token_id,
-                    blank_id,
+                    vocab_size,
+                    &self.suppressed,
+                    self.hotwords.as_ref(),
                     hotword_state,
                 );
                 if token_id != blank_id {
@@ -448,19 +461,37 @@ impl ParakeetTDTModel {
     }
 }
 
+fn is_suppressed(suppressed: &[bool], id: usize) -> bool {
+    suppressed.get(id).copied().unwrap_or(false)
+}
+
+fn argmax_allowed(values: &[f32], suppressed: &[bool]) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    let update = |best: &mut Option<(usize, f32)>, idx: usize, val: f32| {
+        if best.is_none_or(|(_, best_val)| !val.is_nan() && (best_val.is_nan() || val > best_val)) {
+            *best = Some((idx, val));
+        }
+    };
+    if suppressed.is_empty() {
+        for (idx, &val) in values.iter().enumerate() {
+            update(&mut best, idx, val);
+        }
+    } else {
+        for (idx, &val) in values.iter().enumerate() {
+            if !is_suppressed(suppressed, idx) {
+                update(&mut best, idx, val);
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
 /// The token and the duration a TDT joint output predicts: it holds `vocab_size` token logits
 /// followed by the duration logits.
-fn pick(logits: &[f32], vocab_size: usize) -> (usize, usize) {
-    let argmax = |values: &[f32]| {
-        values
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(idx, _)| idx)
-    };
+fn pick(logits: &[f32], vocab_size: usize, suppressed: &[bool]) -> (usize, usize) {
     let (vocab_logits, duration_logits) = logits.split_at(vocab_size.min(logits.len()));
-    let token_id = argmax(vocab_logits).unwrap_or(vocab_size - 1);
-    let duration_step = argmax(duration_logits).unwrap_or(0);
+    let token_id = argmax_allowed(vocab_logits, suppressed).unwrap_or(vocab_size - 1);
+    let duration_step = argmax_allowed(duration_logits, &[]).unwrap_or(0);
     (token_id, duration_step)
 }
 
@@ -471,28 +502,123 @@ fn boost(
     logits: &[f32],
     token: usize,
     blank: usize,
+    suppressed: &[bool],
     state: &mut usize,
 ) -> usize {
     match hotwords {
         Some((hotwords, alpha)) if token != blank => {
             let non_blank = &logits[..blank.min(logits.len())];
-            let (token, next) = hotwords.pick(*state, *alpha, non_blank);
-            *state = next;
-            token
+            let mut boosted = non_blank.to_vec();
+            hotwords.add_bonus(*state, *alpha, &mut boosted);
+            match argmax_allowed(&boosted, suppressed) {
+                Some(picked) => {
+                    *state = hotwords.step(*state, picked).1;
+                    picked
+                }
+                None => token,
+            }
         }
         _ => token,
     }
 }
 
+fn choose(
+    logits: &[f32],
+    vocab_size: usize,
+    suppressed: &[bool],
+    hotwords: Option<&(Hotwords, f32)>,
+    state: &mut usize,
+) -> (usize, usize) {
+    let blank_id = vocab_size - 1;
+    let (token_id, duration_step) = pick(logits, vocab_size, suppressed);
+    let token_id = boost(hotwords, logits, token_id, blank_id, suppressed, state);
+    (token_id, duration_step)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::{choose, pick};
+    use crate::hotwords::Hotwords;
 
     #[test]
     fn pick_splits_token_and_duration_logits() {
         // vocabulary of 3, then 2 duration logits
-        assert_eq!(pick(&[0.1, 0.9, 0.2, 0.3, 0.7], 3), (1, 1));
+        assert_eq!(pick(&[0.1, 0.9, 0.2, 0.3, 0.7], 3, &[]), (1, 1));
         // no duration logits: duration 0
-        assert_eq!(pick(&[0.1, 0.2, 0.9], 3), (2, 0));
+        assert_eq!(pick(&[0.1, 0.2, 0.9], 3, &[]), (2, 0));
+    }
+
+    #[test]
+    fn pick_and_boost_skip_nan_and_prefer_first_on_tie() {
+        let logits = [1.0, f32::NAN, 2.0, 2.0, 0.5, 0.3, 0.7];
+        let suppressed = [true, false, false, false, false];
+        let mut state = 0;
+        assert_eq!(choose(&logits, 5, &suppressed, None, &mut state), (2, 1));
+
+        let boost = (Hotwords::new(&[vec![3]]).unwrap(), 0.0);
+        let mut state = 0;
+        assert_eq!(
+            choose(&logits, 5, &suppressed, Some(&boost), &mut state),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn suppressed_token_is_never_picked_or_boosted() {
+        let logits = [0.0, 2.0, 1.0, 0.5, 0.3, 0.7];
+        let suppressed = [false, true, false, false];
+        let mut state = 0;
+        assert_eq!(choose(&logits, 4, &suppressed, None, &mut state), (2, 1));
+
+        let boost = (Hotwords::new(&[vec![1]]).unwrap(), 10.0);
+        let mut state = 0;
+        assert_eq!(
+            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn suppressing_highest_token_allows_blank_to_win() {
+        let logits = [-1.0, 3.0, 0.2, 1.5, 0.1, 0.9];
+        let suppressed = [false, true, false, false];
+        let boost = (Hotwords::new(&[vec![2]]).unwrap(), 10.0);
+        let mut state = 0;
+        assert_eq!(
+            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            (3, 1)
+        );
+    }
+
+    #[test]
+    fn hotword_still_boosts_allowed_tokens_with_mask_active() {
+        let logits = [1.5, 5.0, 1.0, 0.0, 0.2, 0.8];
+        let suppressed = [false, true, false, false];
+        let boost = (Hotwords::new(&[vec![2]]).unwrap(), 1.0);
+        let mut state = 0;
+        assert_eq!(
+            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn hotword_state_advances_across_steps_with_mask_active() {
+        let suppressed = [false, true, false, false, false];
+        let boost = (Hotwords::new(&[vec![2, 3]]).unwrap(), 1.0);
+        let mut state = 0;
+
+        let step1 = [1.5, 9.0, 1.0, 0.0, 0.0, 0.2, 0.8];
+        assert_eq!(
+            choose(&step1, 5, &suppressed, Some(&boost), &mut state),
+            (2, 1)
+        );
+        assert_ne!(state, 0);
+
+        let step2 = [2.5, 9.0, 0.0, 1.0, 0.0, 0.9, 0.1];
+        assert_eq!(
+            choose(&step2, 5, &suppressed, Some(&boost), &mut state),
+            (3, 0)
+        );
     }
 }
