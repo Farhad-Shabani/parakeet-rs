@@ -33,6 +33,22 @@ pub struct ParakeetTDTModel {
     suppressed: Vec<bool>,
 }
 
+/// Output of one Parakeet TDT encoder pass, reusable across multiple decode passes.
+pub struct EncodedAudio {
+    outputs: Array3<f32>,
+    length: i64,
+}
+
+impl std::fmt::Debug for EncodedAudio {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EncodedAudio")
+            .field("frames", &self.outputs.shape()[2])
+            .field("length", &self.length)
+            .finish()
+    }
+}
+
 /// The encoder graph, on whichever backend its execution configuration selects.
 enum Encoder {
     #[cfg(feature = "ort")]
@@ -225,18 +241,31 @@ impl ParakeetTDTModel {
         )))
     }
 
-    /// Run greedy decoding - returns (token_ids, frame_indices, durations)
-    pub fn forward(
+    /// Run the encoder on extracted audio features so the result can be decoded multiple times.
+    pub fn encode(&mut self, features: Array2<f32>) -> Result<EncodedAudio> {
+        let (outputs, length) = self.run_encoder(&features)?;
+        Ok(EncodedAudio { outputs, length })
+    }
+
+    /// Decode an already-encoded window with the provided hotwords (ignoring any configured via
+    /// [`Self::set_hotwords`]).
+    pub fn decode_encoded(
         &mut self,
-        features: Array2<f32>,
+        encoded: &EncodedAudio,
+        hotwords: Option<(&Hotwords, f32)>,
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
-        // Run encoder
-        let (encoder_out, encoder_len) = self.run_encoder(&features)?;
+        self.decoder_joint
+            .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
+    }
 
-        // Run greedy decoding with decoder_joint
-        let (tokens, frame_indices, durations) = self.greedy_decode(&encoder_out, encoder_len)?;
-
-        Ok((tokens, frame_indices, durations))
+    /// Decode an already-encoded window using the hotwords configured via [`Self::set_hotwords`].
+    pub(crate) fn decode_configured(
+        &mut self,
+        encoded: &EncodedAudio,
+    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let hotwords = self.hotwords.as_ref().map(|(h, alpha)| (h, *alpha));
+        self.decoder_joint
+            .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
     }
 
     fn run_encoder(&mut self, features: &Array2<f32>) -> Result<(Array3<f32>, i64)> {
@@ -311,20 +340,25 @@ impl ParakeetTDTModel {
             Encoder::Burn(encoder) => encoder.run(input, self.speaker_targets.as_ref()),
         }
     }
+}
 
+impl DecoderJoint {
     /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token and
     /// the duration it predicts, and updates the LSTM state when it emits a token.
+    #[allow(clippy::too_many_arguments)]
     fn joint_step(
         &mut self,
+        vocab_size: usize,
+        suppressed: &[bool],
+        hotwords: Option<(&Hotwords, f32)>,
         frame: Array3<f32>,
         last_token: i32,
         state_h: &mut Array3<f32>,
         state_c: &mut Array3<f32>,
         hotword_state: &mut usize,
     ) -> Result<(usize, usize)> {
-        let vocab_size = self.config.vocab_size;
         let blank_id = vocab_size - 1;
-        match &mut self.decoder_joint {
+        match self {
             #[cfg(feature = "ort")]
             DecoderJoint::Ort(session) => {
                 // Current token for prediction network
@@ -346,8 +380,8 @@ impl ParakeetTDTModel {
                 let (token_id, duration_step) = choose(
                     logits_data,
                     vocab_size,
-                    &self.suppressed,
-                    self.hotwords.as_ref(),
+                    suppressed,
+                    hotwords,
                     hotword_state,
                 );
 
@@ -382,8 +416,8 @@ impl ParakeetTDTModel {
                 let (token_id, duration_step) = choose(
                     &step.logits,
                     vocab_size,
-                    &self.suppressed,
-                    self.hotwords.as_ref(),
+                    suppressed,
+                    hotwords,
                     hotword_state,
                 );
                 if token_id != blank_id {
@@ -397,13 +431,16 @@ impl ParakeetTDTModel {
 
     fn greedy_decode(
         &mut self,
-        encoder_out: &Array3<f32>,
-        _encoder_len: i64,
+        config: &TDTModelConfig,
+        suppressed: &[bool],
+        encoded: &EncodedAudio,
+        hotwords: Option<(&Hotwords, f32)>,
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let encoder_out = &encoded.outputs;
         // encoder_out shape: [batch, encoder_dim, time]
         let encoder_dim = encoder_out.shape()[1];
         let time_steps = encoder_out.shape()[2];
-        let vocab_size = self.config.vocab_size;
+        let vocab_size = config.vocab_size;
         let max_tokens_per_step = 10;
         let blank_id = vocab_size - 1;
 
@@ -431,6 +468,9 @@ impl ParakeetTDTModel {
 
             // Run decoder_joint
             let (token_id, duration_step) = self.joint_step(
+                vocab_size,
+                suppressed,
+                hotwords,
                 frame_reshaped,
                 last_emitted_token,
                 &mut state_h,
@@ -498,7 +538,7 @@ fn pick(logits: &[f32], vocab_size: usize, suppressed: &[bool]) -> (usize, usize
 /// With hotwords set and `token` not blank, picks the token again with the bonus added.
 /// Blank stays blank, as in NeMo.
 fn boost(
-    hotwords: Option<&(Hotwords, f32)>,
+    hotwords: Option<(&Hotwords, f32)>,
     logits: &[f32],
     token: usize,
     blank: usize,
@@ -509,7 +549,7 @@ fn boost(
         Some((hotwords, alpha)) if token != blank => {
             let non_blank = &logits[..blank.min(logits.len())];
             let mut boosted = non_blank.to_vec();
-            hotwords.add_bonus(*state, *alpha, &mut boosted);
+            hotwords.add_bonus(*state, alpha, &mut boosted);
             match argmax_allowed(&boosted, suppressed) {
                 Some(picked) => {
                     *state = hotwords.step(*state, picked).1;
@@ -526,7 +566,7 @@ fn choose(
     logits: &[f32],
     vocab_size: usize,
     suppressed: &[bool],
-    hotwords: Option<&(Hotwords, f32)>,
+    hotwords: Option<(&Hotwords, f32)>,
     state: &mut usize,
 ) -> (usize, usize) {
     let blank_id = vocab_size - 1;
@@ -555,10 +595,10 @@ mod tests {
         let mut state = 0;
         assert_eq!(choose(&logits, 5, &suppressed, None, &mut state), (2, 1));
 
-        let boost = (Hotwords::new(&[vec![3]]).unwrap(), 0.0);
+        let hw = Hotwords::new(&[vec![3]]).unwrap();
         let mut state = 0;
         assert_eq!(
-            choose(&logits, 5, &suppressed, Some(&boost), &mut state),
+            choose(&logits, 5, &suppressed, Some((&hw, 0.0)), &mut state),
             (2, 1)
         );
     }
@@ -570,10 +610,10 @@ mod tests {
         let mut state = 0;
         assert_eq!(choose(&logits, 4, &suppressed, None, &mut state), (2, 1));
 
-        let boost = (Hotwords::new(&[vec![1]]).unwrap(), 10.0);
+        let hw = Hotwords::new(&[vec![1]]).unwrap();
         let mut state = 0;
         assert_eq!(
-            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            choose(&logits, 4, &suppressed, Some((&hw, 10.0)), &mut state),
             (2, 1)
         );
     }
@@ -582,10 +622,10 @@ mod tests {
     fn suppressing_highest_token_allows_blank_to_win() {
         let logits = [-1.0, 3.0, 0.2, 1.5, 0.1, 0.9];
         let suppressed = [false, true, false, false];
-        let boost = (Hotwords::new(&[vec![2]]).unwrap(), 10.0);
+        let hw = Hotwords::new(&[vec![2]]).unwrap();
         let mut state = 0;
         assert_eq!(
-            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            choose(&logits, 4, &suppressed, Some((&hw, 10.0)), &mut state),
             (3, 1)
         );
     }
@@ -594,10 +634,10 @@ mod tests {
     fn hotword_still_boosts_allowed_tokens_with_mask_active() {
         let logits = [1.5, 5.0, 1.0, 0.0, 0.2, 0.8];
         let suppressed = [false, true, false, false];
-        let boost = (Hotwords::new(&[vec![2]]).unwrap(), 1.0);
+        let hw = Hotwords::new(&[vec![2]]).unwrap();
         let mut state = 0;
         assert_eq!(
-            choose(&logits, 4, &suppressed, Some(&boost), &mut state),
+            choose(&logits, 4, &suppressed, Some((&hw, 1.0)), &mut state),
             (2, 1)
         );
     }
@@ -605,20 +645,31 @@ mod tests {
     #[test]
     fn hotword_state_advances_across_steps_with_mask_active() {
         let suppressed = [false, true, false, false, false];
-        let boost = (Hotwords::new(&[vec![2, 3]]).unwrap(), 1.0);
+        let hw = Hotwords::new(&[vec![2, 3]]).unwrap();
         let mut state = 0;
 
         let step1 = [1.5, 9.0, 1.0, 0.0, 0.0, 0.2, 0.8];
         assert_eq!(
-            choose(&step1, 5, &suppressed, Some(&boost), &mut state),
+            choose(&step1, 5, &suppressed, Some((&hw, 1.0)), &mut state),
             (2, 1)
         );
         assert_ne!(state, 0);
 
         let step2 = [2.5, 9.0, 0.0, 1.0, 0.0, 0.9, 0.1];
         assert_eq!(
-            choose(&step2, 5, &suppressed, Some(&boost), &mut state),
+            choose(&step2, 5, &suppressed, Some((&hw, 1.0)), &mut state),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn encoded_audio_debug_reports_shape_without_values() {
+        let encoded = super::EncodedAudio {
+            outputs: ndarray::Array3::<f32>::zeros((1, 4, 7)),
+            length: 7,
+        };
+        let rendered = format!("{encoded:?}");
+        assert!(rendered.contains("frames: 7"), "{rendered}");
+        assert!(rendered.contains("length: 7"), "{rendered}");
     }
 }
