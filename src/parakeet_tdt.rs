@@ -149,6 +149,24 @@ impl ParakeetTDT {
         self.model.set_hotwords(hotwords.map(|h| (h, alpha)));
     }
 
+    /// Constrain decoding to a language's script, such as `"en"`, `"en-US"`, or `"ru"`.
+    /// Pass `"auto"` (the default) to disable script filtering.
+    ///
+    /// Because Parakeet TDT has no encoder language input, `set_target_lang` suppresses
+    /// vocabulary tokens outside the chosen script during greedy decoding. `"en"` allows
+    /// ASCII plus `£` and `€`. Other Latin languages allow all Latin letters. Cyrillic and
+    /// Greek languages allow their script plus ASCII letters and suppress `¡` and `¿`.
+    pub fn set_target_lang(&mut self, lang: &str) -> Result<()> {
+        let mask = suppression_mask(self.decoder.vocab(), lang)?;
+        self.model.set_suppressed(mask);
+        Ok(())
+    }
+
+    /// Language codes this model's vocabulary supports for [`Self::set_target_lang`].
+    pub fn available_languages(&self) -> Vec<&'static str> {
+        available_languages_for_vocab(self.decoder.vocab())
+    }
+
     /// Multitalker TDT only: (speaker, everyone else) activity per 80 ms for the next
     /// transcription. `None` hears everyone; exports with a `speaker_gate` input then run
     /// exactly as the base model.
@@ -198,14 +216,388 @@ impl Transcriber for ParakeetTDT {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptPolicy {
+    English,
+    Latin,
+    Cyrillic,
+    Greek,
+}
+
+const MAX_LANG_TAG_BYTES: usize = 64;
+
+const LANGUAGES: &[(&str, ScriptPolicy)] = &[
+    ("bg", ScriptPolicy::Cyrillic),
+    ("cs", ScriptPolicy::Latin),
+    ("da", ScriptPolicy::Latin),
+    ("de", ScriptPolicy::Latin),
+    ("el", ScriptPolicy::Greek),
+    ("en", ScriptPolicy::English),
+    ("es", ScriptPolicy::Latin),
+    ("et", ScriptPolicy::Latin),
+    ("fi", ScriptPolicy::Latin),
+    ("fr", ScriptPolicy::Latin),
+    ("hr", ScriptPolicy::Latin),
+    ("hu", ScriptPolicy::Latin),
+    ("it", ScriptPolicy::Latin),
+    ("lt", ScriptPolicy::Latin),
+    ("lv", ScriptPolicy::Latin),
+    ("mt", ScriptPolicy::Latin),
+    ("nl", ScriptPolicy::Latin),
+    ("pl", ScriptPolicy::Latin),
+    ("pt", ScriptPolicy::Latin),
+    ("ro", ScriptPolicy::Latin),
+    ("ru", ScriptPolicy::Cyrillic),
+    ("sk", ScriptPolicy::Latin),
+    ("sl", ScriptPolicy::Latin),
+    ("sv", ScriptPolicy::Latin),
+    ("uk", ScriptPolicy::Cyrillic),
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct VocabScripts {
+    has_non_ascii_latin: bool,
+    has_cyrillic: bool,
+    has_greek: bool,
+}
+
+impl VocabScripts {
+    fn from_vocab(vocab: &Vocabulary) -> Self {
+        let mut scripts = Self::default();
+        for (id, piece) in vocab.id_to_token.iter().enumerate() {
+            if id == vocab._blank_id || is_special_token(piece) {
+                continue;
+            }
+            for c in piece.chars() {
+                if !c.is_alphabetic() || c.is_ascii_alphabetic() {
+                    continue;
+                }
+                if is_cyrillic(c) {
+                    scripts.has_cyrillic = true;
+                } else if is_greek(c) {
+                    scripts.has_greek = true;
+                } else if is_latin(c) {
+                    scripts.has_non_ascii_latin = true;
+                }
+            }
+        }
+        scripts
+    }
+
+    fn supports(self, policy: ScriptPolicy) -> bool {
+        match policy {
+            ScriptPolicy::English => true,
+            ScriptPolicy::Latin => self.has_non_ascii_latin,
+            ScriptPolicy::Cyrillic => self.has_cyrillic,
+            ScriptPolicy::Greek => self.has_greek,
+        }
+    }
+}
+
+fn available_languages_for_vocab(vocab: &Vocabulary) -> Vec<&'static str> {
+    let scripts = VocabScripts::from_vocab(vocab);
+    let mut langs: Vec<&'static str> = LANGUAGES
+        .iter()
+        .filter_map(|&(code, policy)| scripts.supports(policy).then_some(code))
+        .collect();
+    langs.push("auto");
+    langs
+}
+
+fn parse_target_lang(lang: &str) -> Result<Option<ScriptPolicy>> {
+    if lang.len() > MAX_LANG_TAG_BYTES {
+        return Err(Error::Config("target language tag is too long".into()));
+    }
+    if lang.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let mut parts = lang.split(['-', '_']);
+    let primary = parts.next().unwrap_or("");
+    if parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && let Some((_, policy)) = LANGUAGES
+            .iter()
+            .find(|&&(code, _)| code.eq_ignore_ascii_case(primary))
+    {
+        return Ok(Some(*policy));
+    }
+    Err(Error::Config(format!(
+        "unknown target language {lang:?}, try en, de, fr, ru, auto, ..."
+    )))
+}
+
+fn suppression_mask(vocab: &Vocabulary, lang: &str) -> Result<Vec<bool>> {
+    let Some(policy) = parse_target_lang(lang)? else {
+        return Ok(Vec::new());
+    };
+    let scripts = VocabScripts::from_vocab(vocab);
+    if !scripts.supports(policy) {
+        return Err(Error::Config(format!(
+            "target language '{lang}' is not supported by this model's vocabulary"
+        )));
+    }
+    Ok(vocab
+        .id_to_token
+        .iter()
+        .map(|piece| suppress_piece(piece, policy))
+        .collect())
+}
+
+fn is_special_token(piece: &str) -> bool {
+    piece.starts_with('<') && piece.ends_with('>')
+}
+
+fn is_latin(c: char) -> bool {
+    c.is_alphabetic()
+        && (c.is_ascii_alphabetic()
+            || matches!(
+                c,
+                '\u{00AA}'
+                    | '\u{00BA}'
+                    | '\u{00C0}'..='\u{024F}'
+                    | '\u{1E00}'..='\u{1EFF}'
+                    | '\u{2C60}'..='\u{2C7F}'
+                    | '\u{A720}'..='\u{A7FF}'
+                    | '\u{AB30}'..='\u{AB6F}'
+            ))
+}
+
+fn is_cyrillic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0400}'..='\u{052F}'
+            | '\u{1C80}'..='\u{1C8F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}'
+    )
+}
+
+fn is_greek(c: char) -> bool {
+    matches!(c, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}')
+}
+
+fn suppress_non_latin_script(c: char, in_script: fn(char) -> bool) -> bool {
+    matches!(c, '¡' | '¿') || (c.is_alphabetic() && !c.is_ascii_alphabetic() && !in_script(c))
+}
+
+fn suppress_piece(piece: &str, policy: ScriptPolicy) -> bool {
+    if is_special_token(piece) {
+        return false;
+    }
+    piece.chars().any(|c| match policy {
+        ScriptPolicy::English => !c.is_ascii() && !matches!(c, '\u{2581}' | '£' | '€'),
+        ScriptPolicy::Latin => c.is_alphabetic() && !is_latin(c),
+        ScriptPolicy::Cyrillic => suppress_non_latin_script(c, is_cyrillic),
+        ScriptPolicy::Greek => suppress_non_latin_script(c, is_greek),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_vocab(pieces: &[&str]) -> Vocabulary {
+        let mut id_to_token: Vec<String> = pieces.iter().map(|s| (*s).to_string()).collect();
+        let blank_id = id_to_token.len();
+        id_to_token.push("<blk>".to_string());
+        Vocabulary {
+            id_to_token,
+            _blank_id: blank_id,
+        }
+    }
+
+    fn multilingual_vocab() -> Vocabulary {
+        make_vocab(&[
+            "<unk>",
+            "<|en|>",
+            "▁hello",
+            "▁API",
+            "123",
+            "$",
+            "£",
+            "€",
+            "▁café",
+            "▁über",
+            "▁1ª",
+            "▁2º",
+            "▁¡hola",
+            "▁¿que",
+            "▁«quote»",
+            "¥",
+            "e\u{0301}",
+            "▁привет",
+            "▁Її",
+            "▁γεια",
+        ])
+    }
+
+    fn suppressed_pieces<'a>(vocab: &'a Vocabulary, lang: &str) -> Vec<&'a str> {
+        let mask = suppression_mask(vocab, lang).unwrap();
+        vocab
+            .id_to_token
+            .iter()
+            .enumerate()
+            .filter_map(|(id, piece)| {
+                mask.get(id)
+                    .copied()
+                    .unwrap_or(false)
+                    .then_some(piece.as_str())
+            })
+            .collect()
+    }
 
     // Apps share models across threads, on every backend.
     #[test]
     fn parakeet_tdt_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ParakeetTDT>();
+    }
+
+    #[test]
+    fn target_lang_accepts_case_and_region_subtags() {
+        let vocab = multilingual_vocab();
+        assert!(suppression_mask(&vocab, "auto").unwrap().is_empty());
+        assert!(suppression_mask(&vocab, "AUTO").unwrap().is_empty());
+        assert_eq!(
+            suppression_mask(&vocab, "en").unwrap(),
+            suppression_mask(&vocab, "EN-us").unwrap()
+        );
+        assert_eq!(
+            suppression_mask(&vocab, "ru").unwrap(),
+            suppression_mask(&vocab, "ru_RU").unwrap()
+        );
+        assert_eq!(
+            suppression_mask(&vocab, "pt").unwrap(),
+            suppression_mask(&vocab, "pt-BR").unwrap()
+        );
+    }
+
+    #[test]
+    fn target_lang_rejects_unknown_and_malformed_codes() {
+        let vocab = multilingual_vocab();
+        let overlong = format!("en-{}", "a".repeat(MAX_LANG_TAG_BYTES));
+        for bad in [
+            "",
+            " ",
+            " en ",
+            "en-",
+            "en--US",
+            "en-US!",
+            "en-US ",
+            "auto-US",
+            "ja",
+            "zh",
+            "xx",
+            "english",
+            overlong.as_str(),
+        ] {
+            assert!(suppression_mask(&vocab, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn english_allows_ascii_and_currency_only() {
+        let vocab = multilingual_vocab();
+        assert_eq!(
+            suppressed_pieces(&vocab, "en"),
+            vec![
+                "▁café",
+                "▁über",
+                "▁1ª",
+                "▁2º",
+                "▁¡hola",
+                "▁¿que",
+                "▁«quote»",
+                "¥",
+                "e\u{0301}",
+                "▁привет",
+                "▁Її",
+                "▁γεια",
+            ]
+        );
+    }
+
+    #[test]
+    fn non_english_latin_blocks_cyrillic_and_greek() {
+        let vocab = multilingual_vocab();
+        assert_eq!(
+            suppressed_pieces(&vocab, "de"),
+            vec!["▁привет", "▁Її", "▁γεια"]
+        );
+        assert_eq!(
+            suppressed_pieces(&vocab, "es"),
+            vec!["▁привет", "▁Її", "▁γεια"]
+        );
+    }
+
+    #[test]
+    fn cyrillic_and_greek_keep_ascii_latin_and_currency() {
+        let vocab = multilingual_vocab();
+        assert_eq!(
+            suppressed_pieces(&vocab, "ru"),
+            vec!["▁café", "▁über", "▁1ª", "▁2º", "▁¡hola", "▁¿que", "▁γεια",]
+        );
+        assert_eq!(
+            suppressed_pieces(&vocab, "uk"),
+            vec!["▁café", "▁über", "▁1ª", "▁2º", "▁¡hola", "▁¿que", "▁γεια",]
+        );
+        assert_eq!(
+            suppressed_pieces(&vocab, "el"),
+            vec![
+                "▁café",
+                "▁über",
+                "▁1ª",
+                "▁2º",
+                "▁¡hola",
+                "▁¿que",
+                "▁привет",
+                "▁Її",
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_script_vocabs_only_advertise_present_scripts() {
+        let cyrillic_only = make_vocab(&["<unk>", "▁hello", "▁привет"]);
+        assert_eq!(
+            available_languages_for_vocab(&cyrillic_only),
+            vec!["bg", "en", "ru", "uk", "auto"]
+        );
+        assert!(suppression_mask(&cyrillic_only, "ru").is_ok());
+        assert!(suppression_mask(&cyrillic_only, "de").is_err());
+        assert!(suppression_mask(&cyrillic_only, "el").is_err());
+
+        let latin_only = make_vocab(&["<unk>", "▁hello", "▁über"]);
+        assert!(available_languages_for_vocab(&latin_only).contains(&"de"));
+        assert!(!available_languages_for_vocab(&latin_only).contains(&"ru"));
+        assert!(!available_languages_for_vocab(&latin_only).contains(&"el"));
+        assert!(suppression_mask(&latin_only, "de").is_ok());
+        assert!(suppression_mask(&latin_only, "ru").is_err());
+        assert!(suppression_mask(&latin_only, "el").is_err());
+    }
+
+    #[test]
+    fn english_only_vocab_rejects_non_english_languages() {
+        let vocab = make_vocab(&["<unk>", "▁hello", "▁world", "$", "123"]);
+        assert_eq!(available_languages_for_vocab(&vocab), vec!["en", "auto"]);
+        assert!(suppression_mask(&vocab, "en").unwrap().iter().all(|&s| !s));
+        assert!(suppression_mask(&vocab, "en-GB").is_ok());
+        assert!(suppression_mask(&vocab, "auto").unwrap().is_empty());
+        assert!(suppression_mask(&vocab, "ru").is_err());
+        assert!(suppression_mask(&vocab, "de").is_err());
+        assert!(suppression_mask(&vocab, "el").is_err());
+    }
+
+    #[test]
+    fn every_available_language_is_accepted_and_never_suppresses_blank() {
+        let vocab = multilingual_vocab();
+        let langs = available_languages_for_vocab(&vocab);
+        assert_eq!(langs.len(), 26);
+        for lang in langs {
+            let mask = suppression_mask(&vocab, lang).unwrap();
+            assert!(
+                !mask.get(vocab._blank_id).copied().unwrap_or(false),
+                "blank suppressed for {lang}"
+            );
+        }
     }
 }
