@@ -87,6 +87,17 @@ impl MultitalkerTDT {
         self.model.set_hotwords(phrases, alpha);
     }
 
+    /// Constrain decoding to a language's script, used for every speaker. Same as
+    /// [`ParakeetTDT::set_target_lang`].
+    pub fn set_target_lang(&mut self, lang: &str) -> Result<()> {
+        self.model.set_target_lang(lang)
+    }
+
+    /// Language codes the underlying TDT model supports for [`Self::set_target_lang`].
+    pub fn available_languages(&self) -> Vec<&'static str> {
+        self.model.available_languages()
+    }
+
     /// 16 kHz only. Overlapping speech gives overlapping utterances.
     pub fn transcribe(
         &mut self,
