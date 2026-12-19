@@ -342,22 +342,29 @@ impl ParakeetTDTModel {
     }
 }
 
+struct DecodeParams<'a> {
+    vocab_size: usize,
+    suppressed: &'a [bool],
+    hotwords: Option<(&'a Hotwords, f32)>,
+}
+
+struct DecodeState {
+    state_h: Array3<f32>,
+    state_c: Array3<f32>,
+    hotword_state: usize,
+}
+
 impl DecoderJoint {
     /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token and
     /// the duration it predicts, and updates the LSTM state when it emits a token.
-    #[allow(clippy::too_many_arguments)]
     fn joint_step(
         &mut self,
-        vocab_size: usize,
-        suppressed: &[bool],
-        hotwords: Option<(&Hotwords, f32)>,
+        params: &DecodeParams<'_>,
         frame: Array3<f32>,
         last_token: i32,
-        state_h: &mut Array3<f32>,
-        state_c: &mut Array3<f32>,
-        hotword_state: &mut usize,
+        state: &mut DecodeState,
     ) -> Result<(usize, usize)> {
-        let blank_id = vocab_size - 1;
+        let blank_id = params.vocab_size - 1;
         match self {
             #[cfg(feature = "ort")]
             DecoderJoint::Ort(session) => {
@@ -369,8 +376,8 @@ impl DecoderJoint {
                     "encoder_outputs" => ort::value::Value::from_array(frame)?,
                     "targets" => ort::value::Value::from_array(targets)?,
                     "target_length" => ort::value::Value::from_array(Array1::from_vec(vec![1i32]))?,
-                    "input_states_1" => ort::value::Value::from_array(state_h.clone())?,
-                    "input_states_2" => ort::value::Value::from_array(state_c.clone())?
+                    "input_states_1" => ort::value::Value::from_array(state.state_h.clone())?,
+                    "input_states_2" => ort::value::Value::from_array(state.state_c.clone())?
                 ))?;
 
                 // Extract logits
@@ -379,10 +386,10 @@ impl DecoderJoint {
                     .map_err(|e| Error::Model(format!("Failed to extract logits: {e}")))?;
                 let (token_id, duration_step) = choose(
                     logits_data,
-                    vocab_size,
-                    suppressed,
-                    hotwords,
-                    hotword_state,
+                    params.vocab_size,
+                    params.suppressed,
+                    params.hotwords,
+                    &mut state.hotword_state,
                 );
 
                 if token_id != blank_id {
@@ -391,7 +398,7 @@ impl DecoderJoint {
                         outputs["output_states_1"].try_extract_tensor::<f32>()
                     {
                         let dims = h_shape.as_ref();
-                        *state_h = Array3::from_shape_vec(
+                        state.state_h = Array3::from_shape_vec(
                             (dims[0] as usize, dims[1] as usize, dims[2] as usize),
                             h_data.to_vec(),
                         )
@@ -401,7 +408,7 @@ impl DecoderJoint {
                         outputs["output_states_2"].try_extract_tensor::<f32>()
                     {
                         let dims = c_shape.as_ref();
-                        *state_c = Array3::from_shape_vec(
+                        state.state_c = Array3::from_shape_vec(
                             (dims[0] as usize, dims[1] as usize, dims[2] as usize),
                             c_data.to_vec(),
                         )
@@ -412,17 +419,18 @@ impl DecoderJoint {
             }
             #[cfg(feature = "burn")]
             DecoderJoint::Burn(decoder) => {
-                let step = decoder.step(frame.view(), last_token, state_h, state_c)?;
+                let step =
+                    decoder.step(frame.view(), last_token, &state.state_h, &state.state_c)?;
                 let (token_id, duration_step) = choose(
                     &step.logits,
-                    vocab_size,
-                    suppressed,
-                    hotwords,
-                    hotword_state,
+                    params.vocab_size,
+                    params.suppressed,
+                    params.hotwords,
+                    &mut state.hotword_state,
                 );
                 if token_id != blank_id {
-                    *state_h = step.state_h;
-                    *state_c = step.state_c;
+                    state.state_h = step.state_h;
+                    state.state_c = step.state_c;
                 }
                 Ok((token_id, duration_step))
             }
@@ -443,10 +451,18 @@ impl DecoderJoint {
         let vocab_size = config.vocab_size;
         let max_tokens_per_step = 10;
         let blank_id = vocab_size - 1;
+        let params = DecodeParams {
+            vocab_size,
+            suppressed,
+            hotwords,
+        };
 
         // States: (num_layers=2, batch=1, hidden_dim=640)
-        let mut state_h = Array3::<f32>::zeros((2, 1, 640));
-        let mut state_c = Array3::<f32>::zeros((2, 1, 640));
+        let mut state = DecodeState {
+            state_h: Array3::<f32>::zeros((2, 1, 640)),
+            state_c: Array3::<f32>::zeros((2, 1, 640)),
+            hotword_state: 0,
+        };
 
         let mut tokens = Vec::new();
         let mut frame_indices = Vec::new();
@@ -455,7 +471,6 @@ impl DecoderJoint {
         let mut t = 0;
         let mut emitted_tokens = 0;
         let mut last_emitted_token = blank_id as i32;
-        let mut hotword_state = 0;
 
         // Frame-by-frame RNN-T/TDT greedy decoding
         while t < time_steps {
@@ -467,16 +482,8 @@ impl DecoderJoint {
                 .to_owned();
 
             // Run decoder_joint
-            let (token_id, duration_step) = self.joint_step(
-                vocab_size,
-                suppressed,
-                hotwords,
-                frame_reshaped,
-                last_emitted_token,
-                &mut state_h,
-                &mut state_c,
-                &mut hotword_state,
-            )?;
+            let (token_id, duration_step) =
+                self.joint_step(&params, frame_reshaped, last_emitted_token, &mut state)?;
 
             // Check if blank token
             if token_id != blank_id {
