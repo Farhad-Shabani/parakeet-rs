@@ -45,38 +45,40 @@ fn shared_encoder_decode_matches_transcribe_samples_plain_and_boosted() {
         .decode_encoded(&encoded, Some((&hw, 1.0)), Some(TimestampMode::Tokens))
         .expect("boosted decode_encoded");
 
-    assert_eq!(plain_shared.text, plain_full.text);
-    assert_eq!(plain_shared.tokens.len(), plain_full.tokens.len());
-    for (a, b) in plain_shared.tokens.iter().zip(&plain_full.tokens) {
-        assert_eq!(a.text, b.text);
-        assert_eq!(a.start, b.start);
-        assert_eq!(a.end, b.end);
+    fn token_tuples(tokens: &[parakeet_rs::TimedToken]) -> Vec<(&str, f32, f32)> {
+        tokens
+            .iter()
+            .map(|t| (t.text.as_str(), t.start, t.end))
+            .collect()
     }
+
+    assert_eq!(plain_shared.text, plain_full.text);
+    assert_eq!(
+        token_tuples(&plain_shared.tokens),
+        token_tuples(&plain_full.tokens)
+    );
 
     assert_eq!(boosted_shared.text, boosted_full.text);
-    assert_eq!(boosted_shared.tokens.len(), boosted_full.tokens.len());
-    for (a, b) in boosted_shared.tokens.iter().zip(&boosted_full.tokens) {
-        assert_eq!(a.text, b.text);
-        assert_eq!(a.start, b.start);
-        assert_eq!(a.end, b.end);
-    }
+    assert_eq!(
+        token_tuples(&boosted_shared.tokens),
+        token_tuples(&boosted_full.tokens)
+    );
 
-    // Lazy-fork pair decode must match both independent decodes bit-for-bit when a token flips,
-    // and return None for the secondary decode when nothing flips.
     let pair = tdt
         .decode_encoded_pair(&encoded, None, (&hw, 1.0), Some(TimestampMode::Tokens))
         .expect("decode_encoded_pair");
     assert_eq!(pair.primary.text, plain_full.text);
-    assert_eq!(pair.primary.tokens.len(), plain_full.tokens.len());
+    assert_eq!(
+        token_tuples(&pair.primary.tokens),
+        token_tuples(&plain_full.tokens)
+    );
     if boosted_full.text != plain_full.text {
         let secondary = pair.secondary.expect("diverging hotwords must fork");
         assert_eq!(secondary.text, boosted_full.text);
-        assert_eq!(secondary.tokens.len(), boosted_full.tokens.len());
-        for (a, b) in secondary.tokens.iter().zip(&boosted_full.tokens) {
-            assert_eq!(a.text, b.text);
-            assert_eq!(a.start, b.start);
-            assert_eq!(a.end, b.end);
-        }
+        assert_eq!(
+            token_tuples(&secondary.tokens),
+            token_tuples(&boosted_full.tokens)
+        );
     }
 
     let unrelated = tdt

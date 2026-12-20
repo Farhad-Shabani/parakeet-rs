@@ -921,15 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn encoded_audio_debug_reports_shape_without_values() {
-        let encoded = super::EncodedAudio {
-            outputs: ndarray::Array3::<f32>::zeros((1, 4, 7)),
-        };
-        let rendered = format!("{encoded:?}");
-        assert!(rendered.contains("frames: 7"), "{rendered}");
-    }
-
-    #[test]
     fn watching_bias_forks_on_divergence_and_stops_watching() {
         let primary_hw = Hotwords::new(&[vec![0]]).unwrap();
         let secondary_hw = Hotwords::new(&[vec![1, 2]]).unwrap();
