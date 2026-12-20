@@ -33,7 +33,7 @@ pub struct ParakeetTDTModel {
     suppressed: Vec<bool>,
 }
 
-pub type TdtDecodeOutput = (Vec<usize>, Vec<usize>, Vec<usize>);
+pub(crate) type TdtDecodeOutput = (Vec<usize>, Vec<usize>, Vec<usize>);
 
 pub struct EncodedAudio {
     outputs: Array3<f32>,
@@ -250,14 +250,14 @@ impl ParakeetTDTModel {
         &mut self,
         encoded: &EncodedAudio,
         hotwords: Option<(&Hotwords, f32)>,
-    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    ) -> Result<TdtDecodeOutput> {
         self.decoder_joint
             .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
     }
 
-    /// Decodes `encoded` with `primary` hotwords and forks a `secondary` decode
-    /// only if `secondary` changes a token. Returns `None` for the second pass
-    /// when both decodes are identical.
+    /// Decodes `encoded` with `primary` hotwords and forks a second decode with
+    /// `secondary` layered on top of `primary` only if `secondary` changes a
+    /// token. Returns `None` for the second pass when both decodes are identical.
     pub fn decode_encoded_pair(
         &mut self,
         encoded: &EncodedAudio,
@@ -273,10 +273,7 @@ impl ParakeetTDTModel {
         )
     }
 
-    pub(crate) fn decode_configured(
-        &mut self,
-        encoded: &EncodedAudio,
-    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    pub(crate) fn decode_configured(&mut self, encoded: &EncodedAudio) -> Result<TdtDecodeOutput> {
         let hotwords = self.hotwords.as_ref().map(|(h, alpha)| (h, *alpha));
         self.decoder_joint
             .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
@@ -359,29 +356,76 @@ impl ParakeetTDTModel {
 struct DecodeParams<'a> {
     vocab_size: usize,
     suppressed: &'a [bool],
-    hotwords: Option<(&'a Hotwords, f32)>,
-    extra_hotwords: Option<(&'a Hotwords, f32)>,
 }
 
-struct DecodeState {
+#[derive(Clone, Copy)]
+struct BiasLayer<'a> {
+    hotwords: &'a Hotwords,
+    alpha: f32,
+    state: usize,
+}
+
+impl<'a> BiasLayer<'a> {
+    fn new(hotwords: &'a Hotwords, alpha: f32) -> Option<Self> {
+        (alpha.is_finite() && alpha != 0.0).then_some(Self {
+            hotwords,
+            alpha,
+            state: 0,
+        })
+    }
+
+    fn bonuses(&self, len: usize) -> Vec<f32> {
+        self.hotwords.bonuses(self.state, self.alpha, len)
+    }
+
+    fn advance(&mut self, token: usize) {
+        self.state = self.hotwords.step(self.state, token).1;
+    }
+
+    fn stepped(&self, token: usize) -> Self {
+        Self {
+            state: self.hotwords.step(self.state, token).1,
+            ..*self
+        }
+    }
+}
+
+enum Bias<'a> {
+    None,
+    Single(BiasLayer<'a>),
+    Layered {
+        primary: Option<BiasLayer<'a>>,
+        secondary: BiasLayer<'a>,
+    },
+    Watching {
+        primary: Option<BiasLayer<'a>>,
+        secondary: BiasLayer<'a>,
+    },
+}
+
+struct ForkedToken<'a> {
+    token: usize,
+    bias: Bias<'a>,
+}
+
+struct DecodeState<'a> {
     state_h: Array3<f32>,
     state_c: Array3<f32>,
-    hotword_state: usize,
-    extra_hotword_state: usize,
+    bias: Bias<'a>,
 }
 
-struct DecodeCursor {
+struct DecodeCursor<'a> {
     t: usize,
     emitted_tokens: usize,
     last_emitted_token: i32,
-    state: DecodeState,
+    state: DecodeState<'a>,
     tokens: Vec<usize>,
     frame_indices: Vec<usize>,
     durations: Vec<usize>,
 }
 
-impl DecodeCursor {
-    fn new(blank_id: usize) -> Self {
+impl<'a> DecodeCursor<'a> {
+    fn new(blank_id: usize, bias: Bias<'a>) -> Self {
         Self {
             t: 0,
             emitted_tokens: 0,
@@ -390,8 +434,7 @@ impl DecodeCursor {
             state: DecodeState {
                 state_h: Array3::<f32>::zeros((2, 1, 640)),
                 state_c: Array3::<f32>::zeros((2, 1, 640)),
-                hotword_state: 0,
-                extra_hotword_state: 0,
+                bias,
             },
             tokens: Vec::new(),
             frame_indices: Vec::new(),
@@ -399,32 +442,8 @@ impl DecodeCursor {
         }
     }
 
-    fn into_output(self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    fn into_output(self) -> TdtDecodeOutput {
         (self.tokens, self.frame_indices, self.durations)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ShadowDivergence {
-    token: usize,
-    primary_state: usize,
-    extra_state: usize,
-}
-
-enum ShadowTrack<'a> {
-    Watching {
-        extra: (&'a Hotwords, f32),
-        extra_state: usize,
-    },
-    Forked(Box<DecodeCursor>),
-}
-
-impl ShadowTrack<'_> {
-    fn into_fork(self) -> Option<DecodeCursor> {
-        match self {
-            Self::Watching { .. } => None,
-            Self::Forked(cursor) => Some(*cursor),
-        }
     }
 }
 
@@ -453,16 +472,15 @@ fn advance_cursor(
 
 impl DecoderJoint {
     /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token,
-    /// the predicted duration, and an optional diverged shadow token when `shadow` is active and
-    /// has not yet forked. Updates LSTM state when emitting a non-blank token.
-    fn joint_step(
+    /// the predicted duration, and an optional diverged secondary token when `state.bias` is
+    /// watching. Updates LSTM state when emitting a non-blank token.
+    fn joint_step<'a>(
         &mut self,
         params: &DecodeParams<'_>,
         frame: Array3<f32>,
         last_token: i32,
-        state: &mut DecodeState,
-        shadow: Option<&mut ShadowTrack<'_>>,
-    ) -> Result<(usize, usize, Option<ShadowDivergence>)> {
+        state: &mut DecodeState<'a>,
+    ) -> Result<(usize, usize, Option<ForkedToken<'a>>)> {
         let blank_id = params.vocab_size - 1;
         match self {
             #[cfg(feature = "ort")]
@@ -483,13 +501,8 @@ impl DecoderJoint {
                 let (_, logits_data) = outputs["outputs"]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| Error::Model(format!("Failed to extract logits: {e}")))?;
-                let (token_id, duration_step, divergence) = choose_with_shadow(
-                    logits_data,
-                    params,
-                    &mut state.hotword_state,
-                    &mut state.extra_hotword_state,
-                    shadow,
-                );
+                let (token_id, duration_step, forked) =
+                    choose_token(logits_data, params, &mut state.bias);
 
                 if token_id != blank_id {
                     // Update states when we emit a token
@@ -514,24 +527,19 @@ impl DecoderJoint {
                         .map_err(|e| Error::Model(format!("Failed to update state_c: {e}")))?;
                     }
                 }
-                Ok((token_id, duration_step, divergence))
+                Ok((token_id, duration_step, forked))
             }
             #[cfg(feature = "burn")]
             DecoderJoint::Burn(decoder) => {
                 let step =
                     decoder.step(frame.view(), last_token, &state.state_h, &state.state_c)?;
-                let (token_id, duration_step, divergence) = choose_with_shadow(
-                    &step.logits,
-                    params,
-                    &mut state.hotword_state,
-                    &mut state.extra_hotword_state,
-                    shadow,
-                );
+                let (token_id, duration_step, forked) =
+                    choose_token(&step.logits, params, &mut state.bias);
                 if token_id != blank_id {
                     state.state_h = step.state_h;
                     state.state_c = step.state_c;
                 }
-                Ok((token_id, duration_step, divergence))
+                Ok((token_id, duration_step, forked))
             }
         }
     }
@@ -542,16 +550,18 @@ impl DecoderJoint {
         suppressed: &[bool],
         encoded: &EncodedAudio,
         hotwords: Option<(&Hotwords, f32)>,
-    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    ) -> Result<TdtDecodeOutput> {
         let blank_id = config.vocab_size - 1;
         let params = DecodeParams {
             vocab_size: config.vocab_size,
             suppressed,
-            hotwords,
-            extra_hotwords: None,
         };
-        let cursor = DecodeCursor::new(blank_id);
-        self.greedy_decode_from(&params, encoded, cursor, None)
+        let bias = hotwords
+            .and_then(|(hw, alpha)| BiasLayer::new(hw, alpha))
+            .map_or(Bias::None, Bias::Single);
+        let cursor = DecodeCursor::new(blank_id, bias);
+        let (output, _) = self.greedy_decode_from(&params, encoded, cursor)?;
+        Ok(output)
     }
 
     fn greedy_decode_pair(
@@ -563,43 +573,44 @@ impl DecoderJoint {
         secondary: (&Hotwords, f32),
     ) -> Result<(TdtDecodeOutput, Option<TdtDecodeOutput>)> {
         let blank_id = config.vocab_size - 1;
-        let primary_params = DecodeParams {
+        let params = DecodeParams {
             vocab_size: config.vocab_size,
             suppressed,
-            hotwords: primary,
-            extra_hotwords: None,
         };
-        let cursor = DecodeCursor::new(blank_id);
-        let mut shadow = ShadowTrack::Watching {
-            extra: secondary,
-            extra_state: 0,
+        let primary_layer = primary.and_then(|(hw, alpha)| BiasLayer::new(hw, alpha));
+        let Some(secondary_layer) = BiasLayer::new(secondary.0, secondary.1) else {
+            let bias = primary_layer.map_or(Bias::None, Bias::Single);
+            let (primary_out, _) =
+                self.greedy_decode_from(&params, encoded, DecodeCursor::new(blank_id, bias))?;
+            return Ok((primary_out, None));
         };
-        let plain = self.greedy_decode_from(&primary_params, encoded, cursor, Some(&mut shadow))?;
-        let boosted = match shadow.into_fork() {
-            Some(fork_cursor) => {
-                let boosted_params = DecodeParams {
-                    extra_hotwords: Some(secondary),
-                    ..primary_params
-                };
-                Some(self.greedy_decode_from(&boosted_params, encoded, fork_cursor, None)?)
-            }
+        let cursor = DecodeCursor::new(
+            blank_id,
+            Bias::Watching {
+                primary: primary_layer,
+                secondary: secondary_layer,
+            },
+        );
+        let (primary_out, fork_cursor) = self.greedy_decode_from(&params, encoded, cursor)?;
+        let secondary_out = match fork_cursor {
+            Some(fork) => Some(self.greedy_decode_from(&params, encoded, *fork)?.0),
             None => None,
         };
-        Ok((plain, boosted))
+        Ok((primary_out, secondary_out))
     }
 
-    fn greedy_decode_from(
+    fn greedy_decode_from<'a>(
         &mut self,
         params: &DecodeParams<'_>,
         encoded: &EncodedAudio,
-        mut cursor: DecodeCursor,
-        mut shadow: Option<&mut ShadowTrack<'_>>,
-    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        mut cursor: DecodeCursor<'a>,
+    ) -> Result<(TdtDecodeOutput, Option<Box<DecodeCursor<'a>>>)> {
         let encoder_out = &encoded.outputs;
         // encoder_out shape: [batch, encoder_dim, time]
         let encoder_dim = encoder_out.shape()[1];
         let time_steps = encoder_out.shape()[2];
         let blank_id = params.vocab_size - 1;
+        let mut fork: Option<Box<DecodeCursor<'a>>> = None;
 
         // Frame-by-frame RNN-T/TDT greedy decoding
         while cursor.t < time_steps {
@@ -610,12 +621,11 @@ impl DecoderJoint {
                 .map_err(|e| Error::Model(format!("Failed to reshape frame: {e}")))?
                 .to_owned();
 
-            let (token_id, duration_step, divergence) = self.joint_step(
+            let (token_id, duration_step, forked) = self.joint_step(
                 params,
                 frame_reshaped,
                 cursor.last_emitted_token,
                 &mut cursor.state,
-                shadow.as_deref_mut(),
             )?;
 
             let (next_t, next_emitted) = advance_cursor(
@@ -627,24 +637,21 @@ impl DecoderJoint {
             );
 
             if token_id != blank_id {
-                if let Some(div) = divergence
-                    && let Some(shadow) = shadow.as_deref_mut()
-                {
+                if let Some(forked) = forked {
                     let mut alt_tokens = cursor.tokens.clone();
                     let mut alt_frames = cursor.frame_indices.clone();
                     let mut alt_durations = cursor.durations.clone();
-                    alt_tokens.push(div.token);
+                    alt_tokens.push(forked.token);
                     alt_frames.push(cursor.t);
                     alt_durations.push(duration_step);
-                    *shadow = ShadowTrack::Forked(Box::new(DecodeCursor {
+                    fork = Some(Box::new(DecodeCursor {
                         t: next_t,
                         emitted_tokens: next_emitted,
-                        last_emitted_token: div.token as i32,
+                        last_emitted_token: forked.token as i32,
                         state: DecodeState {
                             state_h: cursor.state.state_h.clone(),
                             state_c: cursor.state.state_c.clone(),
-                            hotword_state: div.primary_state,
-                            extra_hotword_state: div.extra_state,
+                            bias: forked.bias,
                         },
                         tokens: alt_tokens,
                         frame_indices: alt_frames,
@@ -660,7 +667,7 @@ impl DecoderJoint {
             cursor.emitted_tokens = next_emitted;
         }
 
-        Ok(cursor.into_output())
+        Ok((cursor.into_output(), fork))
     }
 }
 
@@ -709,92 +716,139 @@ fn choose(
     let params = DecodeParams {
         vocab_size,
         suppressed,
-        hotwords,
-        extra_hotwords: None,
     };
-    let mut extra_state = 0;
-    let (token_id, duration_step, _) =
-        choose_with_shadow(logits, &params, state, &mut extra_state, None);
+    let mut bias = hotwords
+        .and_then(|(hw, alpha)| {
+            BiasLayer::new(hw, alpha).map(|mut layer| {
+                layer.state = *state;
+                layer
+            })
+        })
+        .map_or(Bias::None, Bias::Single);
+    let (token_id, duration_step, _) = choose_token(logits, &params, &mut bias);
+    if let Bias::Single(layer) = bias {
+        *state = layer.state;
+    }
     (token_id, duration_step)
 }
 
-/// Picks the next token and duration, applying `params.hotwords` and optional
-/// `params.extra_hotwords` (layered additively). Blank stays blank, as in NeMo.
-fn choose_with_shadow(
+fn combine_bonus(primary: f32, secondary: f32) -> f32 {
+    if primary > 0.0 && secondary > 0.0 {
+        primary.max(secondary)
+    } else if primary < 0.0 && secondary < 0.0 {
+        primary.min(secondary)
+    } else {
+        primary + secondary
+    }
+}
+
+fn pick_with_bonuses(
+    non_blank: &[f32],
+    bonuses: &[f32],
+    suppressed: &[bool],
+    fallback: usize,
+) -> usize {
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, (&logit, &bonus)) in non_blank.iter().zip(bonuses).enumerate() {
+        if !suppressed.is_empty() && is_suppressed(suppressed, idx) {
+            continue;
+        }
+        let val = logit + bonus;
+        if best.is_none_or(|(_, best_val)| !val.is_nan() && (best_val.is_nan() || val > best_val)) {
+            best = Some((idx, val));
+        }
+    }
+    best.map_or(fallback, |(idx, _)| idx)
+}
+
+fn layered_bonuses(
+    primary: Option<BiasLayer<'_>>,
+    secondary: BiasLayer<'_>,
+    len: usize,
+) -> Vec<f32> {
+    let mut secondary_bonuses = secondary.bonuses(len);
+    if let Some(primary) = primary {
+        let primary_bonuses = primary.bonuses(len);
+        for (sec, pri) in secondary_bonuses.iter_mut().zip(primary_bonuses) {
+            *sec = combine_bonus(pri, *sec);
+        }
+    }
+    secondary_bonuses
+}
+
+/// Picks the next token and duration under `bias`. Blank stays blank, as in NeMo.
+fn choose_token<'a>(
     logits: &[f32],
     params: &DecodeParams<'_>,
-    primary_state: &mut usize,
-    extra_state: &mut usize,
-    shadow: Option<&mut ShadowTrack<'_>>,
-) -> (usize, usize, Option<ShadowDivergence>) {
+    bias: &mut Bias<'a>,
+) -> (usize, usize, Option<ForkedToken<'a>>) {
     let blank_id = params.vocab_size - 1;
     let (raw_token, duration_step) = pick(logits, params.vocab_size, params.suppressed);
     if raw_token == blank_id {
         return (blank_id, duration_step, None);
     }
-
-    let prev_primary_state = *primary_state;
     let non_blank = &logits[..blank_id.min(logits.len())];
-    let mut base_buf = if params.hotwords.is_some()
-        || params.extra_hotwords.is_some()
-        || matches!(shadow, Some(ShadowTrack::Watching { .. }))
-    {
-        Some(non_blank.to_vec())
-    } else {
-        None
-    };
 
-    if let (Some((hw, alpha)), Some(buf)) = (params.hotwords, base_buf.as_mut()) {
-        hw.add_bonus(prev_primary_state, alpha, buf);
-    }
-
-    if let (Some((extra_hw, extra_alpha)), Some(buf)) = (params.extra_hotwords, base_buf.as_mut()) {
-        extra_hw.add_bonus(*extra_state, extra_alpha, buf);
-        let token_id = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
-        if let Some((hw, _)) = params.hotwords {
-            *primary_state = hw.step(prev_primary_state, token_id).1;
+    match bias {
+        Bias::None => (raw_token, duration_step, None),
+        Bias::Single(layer) => {
+            let bonuses = layer.bonuses(non_blank.len());
+            let token_id = pick_with_bonuses(non_blank, &bonuses, params.suppressed, raw_token);
+            layer.advance(token_id);
+            (token_id, duration_step, None)
         }
-        *extra_state = extra_hw.step(*extra_state, token_id).1;
-        return (token_id, duration_step, None);
-    }
-
-    let token_id = match (params.hotwords, base_buf.as_deref()) {
-        (Some((hw, _)), Some(buf)) => {
-            let picked = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
-            *primary_state = hw.step(prev_primary_state, picked).1;
-            picked
-        }
-        _ => raw_token,
-    };
-
-    let divergence = match (shadow, base_buf.as_mut()) {
-        (
-            Some(ShadowTrack::Watching {
-                extra: (extra_hw, extra_alpha),
-                extra_state: shadow_extra_state,
-            }),
-            Some(buf),
-        ) => {
-            extra_hw.add_bonus(*shadow_extra_state, *extra_alpha, buf);
-            let shadow_token = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
-            let next_extra_state = extra_hw.step(*shadow_extra_state, shadow_token).1;
-            if shadow_token != token_id {
-                let alt_primary_state = params
-                    .hotwords
-                    .map_or(0, |(hw, _)| hw.step(prev_primary_state, shadow_token).1);
-                Some(ShadowDivergence {
-                    token: shadow_token,
-                    primary_state: alt_primary_state,
-                    extra_state: next_extra_state,
-                })
-            } else {
-                *shadow_extra_state = next_extra_state;
-                None
+        Bias::Layered { primary, secondary } => {
+            let bonuses = layered_bonuses(*primary, *secondary, non_blank.len());
+            let token_id = pick_with_bonuses(non_blank, &bonuses, params.suppressed, raw_token);
+            if let Some(primary) = primary {
+                primary.advance(token_id);
             }
+            secondary.advance(token_id);
+            (token_id, duration_step, None)
         }
-        _ => None,
-    };
-    (token_id, duration_step, divergence)
+        Bias::Watching { primary, secondary } => {
+            let (primary_token, primary_bonuses) = match primary {
+                Some(layer) => {
+                    let bonuses = layer.bonuses(non_blank.len());
+                    let token =
+                        pick_with_bonuses(non_blank, &bonuses, params.suppressed, raw_token);
+                    (token, Some(bonuses))
+                }
+                None => (raw_token, None),
+            };
+            let mut combined = secondary.bonuses(non_blank.len());
+            if let Some(primary_bonuses) = primary_bonuses {
+                for (sec, pri) in combined.iter_mut().zip(primary_bonuses) {
+                    *sec = combine_bonus(pri, *sec);
+                }
+            }
+            let secondary_token =
+                pick_with_bonuses(non_blank, &combined, params.suppressed, raw_token);
+            if secondary_token != primary_token {
+                let fork_bias = Bias::Layered {
+                    primary: primary.map(|layer| layer.stepped(secondary_token)),
+                    secondary: secondary.stepped(secondary_token),
+                };
+                *bias = match *primary {
+                    Some(layer) => Bias::Single(layer.stepped(primary_token)),
+                    None => Bias::None,
+                };
+                return (
+                    primary_token,
+                    duration_step,
+                    Some(ForkedToken {
+                        token: secondary_token,
+                        bias: fork_bias,
+                    }),
+                );
+            }
+            if let Some(primary) = primary {
+                primary.advance(primary_token);
+            }
+            secondary.advance(primary_token);
+            (primary_token, duration_step, None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -894,89 +948,81 @@ mod tests {
     }
 
     #[test]
-    fn shadow_tracking_reports_none_until_a_token_flips() {
+    fn watching_bias_forks_on_divergence_and_stops_watching() {
         let primary_hw = Hotwords::new(&[vec![0]]).unwrap();
-        let extra_hw = Hotwords::new(&[vec![1, 2]]).unwrap();
+        let secondary_hw = Hotwords::new(&[vec![1, 2]]).unwrap();
         let params = super::DecodeParams {
             vocab_size: 4,
             suppressed: &[],
-            hotwords: Some((&primary_hw, 1.0)),
-            extra_hotwords: None,
         };
-        let mut primary_state = 0;
-        let mut extra_state = 0;
-        let mut shadow = super::ShadowTrack::Watching {
-            extra: (&extra_hw, 1.5),
-            extra_state: 0,
+        let mut bias = super::Bias::Watching {
+            primary: super::BiasLayer::new(&primary_hw, 1.0),
+            secondary: super::BiasLayer::new(&secondary_hw, 1.5).unwrap(),
         };
 
-        // Primary hotword flips token 0 at 1.0 in BOTH passes -> no shadow divergence.
+        // Primary hotword flips token 0 at 1.0 in both passes -> no fork.
         let step0 = [0.6, -0.5, 1.0, 0.0, 0.1, 0.9];
-        assert_eq!(
-            super::choose_with_shadow(
-                &step0,
-                &params,
-                &mut primary_state,
-                &mut extra_state,
-                Some(&mut shadow),
-            ),
-            (0, 1, None)
-        );
+        let (tok, dur, fork) = super::choose_token(&step0, &params, &mut bias);
+        assert_eq!((tok, dur), (0, 1));
+        assert!(fork.is_none());
 
-        // Primary hotword stays at 1.0 in the shadow pass (0.6 + 1.0 < 1.8), so it
-        // does not falsely flip at extra's 1.5 strength (which would make 2.1 > 1.8).
+        // Primary stays at 1.0 in secondary pass (0.6 + 1.0 < 1.8) -> no fork.
         let step0b = [0.6, -0.5, 1.8, 0.0, 0.1, 0.9];
-        assert_eq!(
-            super::choose_with_shadow(
-                &step0b,
-                &params,
-                &mut primary_state,
-                &mut extra_state,
-                Some(&mut shadow),
-            ),
-            (2, 1, None)
-        );
+        let (tok, dur, fork) = super::choose_token(&step0b, &params, &mut bias);
+        assert_eq!((tok, dur), (2, 1));
+        assert!(fork.is_none());
 
-        // Token 1 wins without boosting too -> no flip, but shadow trie advances.
+        // Token 1 wins without boosting -> no fork, secondary trie advances.
         let step1 = [0.2, 5.0, 0.1, 0.0, 0.1, 0.9];
-        assert_eq!(
-            super::choose_with_shadow(
-                &step1,
-                &params,
-                &mut primary_state,
-                &mut extra_state,
-                Some(&mut shadow),
-            ),
-            (1, 1, None)
-        );
+        let (tok, dur, fork) = super::choose_token(&step1, &params, &mut bias);
+        assert_eq!((tok, dur), (1, 1));
+        assert!(fork.is_none());
         assert!(matches!(
-            shadow,
-            super::ShadowTrack::Watching { extra_state, .. } if extra_state != 0
+            bias,
+            super::Bias::Watching { secondary, .. } if secondary.state != 0
         ));
 
-        // Blank stays blank -> no flip.
+        // Blank stays blank -> no fork.
         let step2 = [0.1, 0.1, 0.1, 5.0, 0.1, 0.9];
-        assert_eq!(
-            super::choose_with_shadow(
-                &step2,
-                &params,
-                &mut primary_state,
-                &mut extra_state,
-                Some(&mut shadow),
-            ),
-            (3, 1, None)
-        );
+        let (tok, dur, fork) = super::choose_token(&step2, &params, &mut bias);
+        assert_eq!((tok, dur), (3, 1));
+        assert!(fork.is_none());
 
-        // Token 0 leads under primary, but depth-2 extra bonus flips winner to token 2.
+        // Depth-2 secondary bonus flips token 0 -> token 2 and downgrades watching to single.
         let step3 = [2.5, 0.1, 1.0, 0.0, 0.9, 0.1];
-        let (tok, dur, div) = super::choose_with_shadow(
-            &step3,
-            &params,
-            &mut primary_state,
-            &mut extra_state,
-            Some(&mut shadow),
-        );
+        let (tok, dur, fork) = super::choose_token(&step3, &params, &mut bias);
         assert_eq!((tok, dur), (0, 0));
-        assert_eq!(div.map(|d| d.token), Some(2));
+        let mut forked_bias = fork.expect("diverging secondary token must fork").bias;
+        assert!(matches!(bias, super::Bias::Single(_)));
+        assert!(matches!(forked_bias, super::Bias::Layered { .. }));
+
+        // Layered pass keeps boosting primary tokens too.
+        let step4 = [0.6, -0.5, 1.0, 0.0, 0.1, 0.9];
+        let (tok, dur, fork) = super::choose_token(&step4, &params, &mut forked_bias);
+        assert_eq!((tok, dur), (0, 1));
+        assert!(fork.is_none());
+    }
+
+    #[test]
+    fn overlapping_primary_and_secondary_phrases_take_max_instead_of_stacking() {
+        let primary_hw = Hotwords::new(&[vec![0]]).unwrap();
+        let secondary_hw = Hotwords::new(&[vec![0]]).unwrap();
+        let params = super::DecodeParams {
+            vocab_size: 4,
+            suppressed: &[],
+        };
+        let mut bias = super::Bias::Layered {
+            primary: super::BiasLayer::new(&primary_hw, 1.0),
+            secondary: super::BiasLayer::new(&secondary_hw, 1.5).unwrap(),
+        };
+
+        // Token 0 gets max(1.0, 1.5) = 1.5, not 1.0 + 1.5 = 2.5, so 0.0 + 1.5 < 2.0.
+        let logits = [0.0, 2.0, -1.0, -5.0, 0.1, 0.9];
+        let (tok, _, _) = super::choose_token(&logits, &params, &mut bias);
+        assert_eq!(tok, 1);
+
+        // Non-finite alpha is treated as disabled rather than poisoning argmax.
+        assert!(super::BiasLayer::new(&primary_hw, f32::NAN).is_none());
+        assert!(super::BiasLayer::new(&primary_hw, f32::INFINITY).is_none());
     }
 }

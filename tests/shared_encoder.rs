@@ -63,16 +63,16 @@ fn shared_encoder_decode_matches_transcribe_samples_plain_and_boosted() {
 
     // Lazy-fork pair decode must match both independent decodes bit-for-bit when a token flips,
     // and return None for the secondary decode when nothing flips.
-    let (pair_plain, pair_boosted) = tdt
+    let pair = tdt
         .decode_encoded_pair(&encoded, None, (&hw, 1.0), Some(TimestampMode::Tokens))
         .expect("decode_encoded_pair");
-    assert_eq!(pair_plain.text, plain_full.text);
-    assert_eq!(pair_plain.tokens.len(), plain_full.tokens.len());
+    assert_eq!(pair.primary.text, plain_full.text);
+    assert_eq!(pair.primary.tokens.len(), plain_full.tokens.len());
     if boosted_full.text != plain_full.text {
-        let pair_boosted = pair_boosted.expect("diverging hotwords must fork");
-        assert_eq!(pair_boosted.text, boosted_full.text);
-        assert_eq!(pair_boosted.tokens.len(), boosted_full.tokens.len());
-        for (a, b) in pair_boosted.tokens.iter().zip(&boosted_full.tokens) {
+        let secondary = pair.secondary.expect("diverging hotwords must fork");
+        assert_eq!(secondary.text, boosted_full.text);
+        assert_eq!(secondary.tokens.len(), boosted_full.tokens.len());
+        for (a, b) in secondary.tokens.iter().zip(&boosted_full.tokens) {
             assert_eq!(a.text, b.text);
             assert_eq!(a.start, b.start);
             assert_eq!(a.end, b.end);
@@ -82,7 +82,7 @@ fn shared_encoder_decode_matches_transcribe_samples_plain_and_boosted() {
     let unrelated = tdt
         .build_hotwords(&["xyzzyx", "qwertzuiop"])
         .expect("unrelated hotwords");
-    let (same_plain, same_boosted) = tdt
+    let same = tdt
         .decode_encoded_pair(
             &encoded,
             None,
@@ -90,6 +90,9 @@ fn shared_encoder_decode_matches_transcribe_samples_plain_and_boosted() {
             Some(TimestampMode::Tokens),
         )
         .expect("unrelated decode_encoded_pair");
-    assert_eq!(same_plain.text, plain_full.text);
-    assert!(same_boosted.is_none(), "unrelated phrases should not fork");
+    assert_eq!(same.primary.text, plain_full.text);
+    assert!(
+        same.secondary.is_none(),
+        "unrelated phrases should not fork"
+    );
 }

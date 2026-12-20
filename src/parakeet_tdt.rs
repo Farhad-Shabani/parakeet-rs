@@ -12,6 +12,14 @@ use crate::transcriber::Transcriber;
 use crate::vocab::Vocabulary;
 use std::path::{Path, PathBuf};
 
+/// Primary and optional secondary results from [`ParakeetTDT::decode_encoded_pair`].
+#[derive(Debug, Clone)]
+pub struct DecodePair {
+    pub primary: TranscriptionResult,
+    /// `None` when `secondary` hotwords produced the exact same tokens as `primary`.
+    pub secondary: Option<TranscriptionResult>,
+}
+
 /// Parakeet TDT model for multilingual ASR
 pub struct ParakeetTDT {
     model: ParakeetTDTModel,
@@ -183,25 +191,26 @@ impl ParakeetTDT {
 
     /// Decodes `encoded` with `primary` hotwords and forks a second decode with
     /// `secondary` layered on top of `primary` only if `secondary` changes a
-    /// token. Returns `None` for the second result when both decodes are identical.
+    /// token. Overlapping tokens take the stronger bonus rather than stacking
+    /// both weights. Ignores any hotwords configured via [`Self::set_hotwords`].
     pub fn decode_encoded_pair(
         &mut self,
         encoded: &EncodedAudio,
         primary: Option<(&Hotwords, f32)>,
         secondary: (&Hotwords, f32),
         mode: Option<TimestampMode>,
-    ) -> Result<(TranscriptionResult, Option<TranscriptionResult>)> {
-        let ((p_tokens, p_frames, p_durations), boosted) = self
+    ) -> Result<DecodePair> {
+        let ((p_tokens, p_frames, p_durations), secondary_raw) = self
             .model
             .decode_encoded_pair(encoded, primary, secondary)?;
-        let plain = self.finish_decode(&p_tokens, &p_frames, &p_durations, mode)?;
-        let boosted = match boosted {
-            Some((b_tokens, b_frames, b_durations)) => {
-                Some(self.finish_decode(&b_tokens, &b_frames, &b_durations, mode)?)
+        let primary = self.finish_decode(&p_tokens, &p_frames, &p_durations, mode)?;
+        let secondary = match secondary_raw {
+            Some((s_tokens, s_frames, s_durations)) => {
+                Some(self.finish_decode(&s_tokens, &s_frames, &s_durations, mode)?)
             }
             None => None,
         };
-        Ok((plain, boosted))
+        Ok(DecodePair { primary, secondary })
     }
 
     fn finish_decode(
