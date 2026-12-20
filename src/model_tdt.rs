@@ -33,10 +33,8 @@ pub struct ParakeetTDTModel {
     suppressed: Vec<bool>,
 }
 
-/// Output of one Parakeet TDT encoder pass, reusable across multiple decode passes.
 pub struct EncodedAudio {
     outputs: Array3<f32>,
-    length: i64,
 }
 
 impl std::fmt::Debug for EncodedAudio {
@@ -44,7 +42,6 @@ impl std::fmt::Debug for EncodedAudio {
         formatter
             .debug_struct("EncodedAudio")
             .field("frames", &self.outputs.shape()[2])
-            .field("length", &self.length)
             .finish()
     }
 }
@@ -241,14 +238,12 @@ impl ParakeetTDTModel {
         )))
     }
 
-    /// Run the encoder on extracted audio features so the result can be decoded multiple times.
     pub fn encode(&mut self, features: Array2<f32>) -> Result<EncodedAudio> {
-        let (outputs, length) = self.run_encoder(&features)?;
-        Ok(EncodedAudio { outputs, length })
+        let (outputs, _encoded_len) = self.run_encoder(&features)?;
+        Ok(EncodedAudio { outputs })
     }
 
-    /// Decode an already-encoded window with the provided hotwords (ignoring any configured via
-    /// [`Self::set_hotwords`]).
+    /// Uses only `hotwords` and ignores any configured via [`Self::set_hotwords`].
     pub fn decode_encoded(
         &mut self,
         encoded: &EncodedAudio,
@@ -258,7 +253,6 @@ impl ParakeetTDTModel {
             .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
     }
 
-    /// Decode an already-encoded window using the hotwords configured via [`Self::set_hotwords`].
     pub(crate) fn decode_configured(
         &mut self,
         encoded: &EncodedAudio,
@@ -673,10 +667,8 @@ mod tests {
     fn encoded_audio_debug_reports_shape_without_values() {
         let encoded = super::EncodedAudio {
             outputs: ndarray::Array3::<f32>::zeros((1, 4, 7)),
-            length: 7,
         };
         let rendered = format!("{encoded:?}");
         assert!(rendered.contains("frames: 7"), "{rendered}");
-        assert!(rendered.contains("length: 7"), "{rendered}");
     }
 }

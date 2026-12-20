@@ -133,7 +133,6 @@ impl ParakeetTDT {
         &self.preprocessor_config
     }
 
-    /// Compiles `phrases` into a reusable hotword graph for [`Self::decode_encoded`].
     /// Returns `None` when `phrases` contains no encodable tokens.
     pub fn build_hotwords(&self, phrases: &[&str]) -> Option<Hotwords> {
         let vocab = self.decoder.vocab();
@@ -155,8 +154,6 @@ impl ParakeetTDT {
         self.model.set_hotwords(hotwords.map(|h| (h, alpha)));
     }
 
-    /// Runs feature extraction and the encoder once so the result can be decoded multiple times
-    /// with different hotword graphs via [`Self::decode_encoded`].
     pub fn encode_samples(
         &mut self,
         audio: Vec<f32>,
@@ -173,8 +170,7 @@ impl ParakeetTDT {
         self.model.encode(features)
     }
 
-    /// Runs TDT greedy decoding on `encoded` using `hotwords` (ignoring any hotwords configured
-    /// via [`Self::set_hotwords`]).
+    /// Uses only `hotwords` and ignores any configured via [`Self::set_hotwords`].
     pub fn decode_encoded(
         &mut self,
         encoded: &EncodedAudio,
