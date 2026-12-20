@@ -7,7 +7,7 @@ use crate::execution::ModelConfig as ExecutionConfig;
 use crate::hotwords::Hotwords;
 use crate::model_tdt::{EncodedAudio, ParakeetTDTModel};
 use crate::nemotron::SentencePieceVocab;
-use crate::timestamps::{process_timestamps, rebuild_text, TimestampMode};
+use crate::timestamps::{TimestampMode, process_timestamps, rebuild_text};
 use crate::transcriber::Transcriber;
 use crate::vocab::Vocabulary;
 use std::path::{Path, PathBuf};
@@ -181,9 +181,9 @@ impl ParakeetTDT {
         self.finish_decode(&tokens, &frame_indices, &durations, mode)
     }
 
-    /// Decodes `encoded` with `primary` hotwords and forks a `secondary` decode
-    /// only if `secondary` changes a token. Returns `None` for the second result
-    /// when both decodes are identical.
+    /// Decodes `encoded` with `primary` hotwords and forks a second decode with
+    /// `secondary` layered on top of `primary` only if `secondary` changes a
+    /// token. Returns `None` for the second result when both decodes are identical.
     pub fn decode_encoded_pair(
         &mut self,
         encoded: &EncodedAudio,
@@ -191,8 +191,9 @@ impl ParakeetTDT {
         secondary: (&Hotwords, f32),
         mode: Option<TimestampMode>,
     ) -> Result<(TranscriptionResult, Option<TranscriptionResult>)> {
-        let ((p_tokens, p_frames, p_durations), boosted) =
-            self.model.decode_encoded_pair(encoded, primary, secondary)?;
+        let ((p_tokens, p_frames, p_durations), boosted) = self
+            .model
+            .decode_encoded_pair(encoded, primary, secondary)?;
         let plain = self.finish_decode(&p_tokens, &p_frames, &p_durations, mode)?;
         let boosted = match boosted {
             Some((b_tokens, b_frames, b_durations)) => {

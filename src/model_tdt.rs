@@ -360,12 +360,14 @@ struct DecodeParams<'a> {
     vocab_size: usize,
     suppressed: &'a [bool],
     hotwords: Option<(&'a Hotwords, f32)>,
+    extra_hotwords: Option<(&'a Hotwords, f32)>,
 }
 
 struct DecodeState {
     state_h: Array3<f32>,
     state_c: Array3<f32>,
     hotword_state: usize,
+    extra_hotword_state: usize,
 }
 
 struct DecodeCursor {
@@ -389,6 +391,7 @@ impl DecodeCursor {
                 state_h: Array3::<f32>::zeros((2, 1, 640)),
                 state_c: Array3::<f32>::zeros((2, 1, 640)),
                 hotword_state: 0,
+                extra_hotword_state: 0,
             },
             tokens: Vec::new(),
             frame_indices: Vec::new(),
@@ -401,10 +404,28 @@ impl DecodeCursor {
     }
 }
 
-struct ShadowTrack<'a> {
-    hotwords: (&'a Hotwords, f32),
-    hotword_state: usize,
-    fork: Option<DecodeCursor>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShadowDivergence {
+    token: usize,
+    primary_state: usize,
+    extra_state: usize,
+}
+
+enum ShadowTrack<'a> {
+    Watching {
+        extra: (&'a Hotwords, f32),
+        extra_state: usize,
+    },
+    Forked(Box<DecodeCursor>),
+}
+
+impl ShadowTrack<'_> {
+    fn into_fork(self) -> Option<DecodeCursor> {
+        match self {
+            Self::Watching { .. } => None,
+            Self::Forked(cursor) => Some(*cursor),
+        }
+    }
 }
 
 const MAX_TOKENS_PER_STEP: usize = 10;
@@ -441,7 +462,7 @@ impl DecoderJoint {
         last_token: i32,
         state: &mut DecodeState,
         shadow: Option<&mut ShadowTrack<'_>>,
-    ) -> Result<(usize, usize, Option<usize>)> {
+    ) -> Result<(usize, usize, Option<ShadowDivergence>)> {
         let blank_id = params.vocab_size - 1;
         match self {
             #[cfg(feature = "ort")]
@@ -462,8 +483,13 @@ impl DecoderJoint {
                 let (_, logits_data) = outputs["outputs"]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| Error::Model(format!("Failed to extract logits: {e}")))?;
-                let (token_id, duration_step, alt_token) =
-                    choose_with_shadow(logits_data, params, &mut state.hotword_state, shadow);
+                let (token_id, duration_step, divergence) = choose_with_shadow(
+                    logits_data,
+                    params,
+                    &mut state.hotword_state,
+                    &mut state.extra_hotword_state,
+                    shadow,
+                );
 
                 if token_id != blank_id {
                     // Update states when we emit a token
@@ -488,19 +514,24 @@ impl DecoderJoint {
                         .map_err(|e| Error::Model(format!("Failed to update state_c: {e}")))?;
                     }
                 }
-                Ok((token_id, duration_step, alt_token))
+                Ok((token_id, duration_step, divergence))
             }
             #[cfg(feature = "burn")]
             DecoderJoint::Burn(decoder) => {
                 let step =
                     decoder.step(frame.view(), last_token, &state.state_h, &state.state_c)?;
-                let (token_id, duration_step, alt_token) =
-                    choose_with_shadow(&step.logits, params, &mut state.hotword_state, shadow);
+                let (token_id, duration_step, divergence) = choose_with_shadow(
+                    &step.logits,
+                    params,
+                    &mut state.hotword_state,
+                    &mut state.extra_hotword_state,
+                    shadow,
+                );
                 if token_id != blank_id {
                     state.state_h = step.state_h;
                     state.state_c = step.state_c;
                 }
-                Ok((token_id, duration_step, alt_token))
+                Ok((token_id, duration_step, divergence))
             }
         }
     }
@@ -513,8 +544,14 @@ impl DecoderJoint {
         hotwords: Option<(&Hotwords, f32)>,
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
         let blank_id = config.vocab_size - 1;
+        let params = DecodeParams {
+            vocab_size: config.vocab_size,
+            suppressed,
+            hotwords,
+            extra_hotwords: None,
+        };
         let cursor = DecodeCursor::new(blank_id);
-        self.greedy_decode_from(config, suppressed, encoded, hotwords, cursor, None)
+        self.greedy_decode_from(&params, encoded, cursor, None)
     }
 
     fn greedy_decode_pair(
@@ -526,29 +563,26 @@ impl DecoderJoint {
         secondary: (&Hotwords, f32),
     ) -> Result<(TdtDecodeOutput, Option<TdtDecodeOutput>)> {
         let blank_id = config.vocab_size - 1;
-        let cursor = DecodeCursor::new(blank_id);
-        let mut shadow = ShadowTrack {
-            hotwords: secondary,
-            hotword_state: 0,
-            fork: None,
-        };
-        let plain = self.greedy_decode_from(
-            config,
+        let primary_params = DecodeParams {
+            vocab_size: config.vocab_size,
             suppressed,
-            encoded,
-            primary,
-            cursor,
-            Some(&mut shadow),
-        )?;
-        let boosted = match shadow.fork {
-            Some(fork_cursor) => Some(self.greedy_decode_from(
-                config,
-                suppressed,
-                encoded,
-                Some(secondary),
-                fork_cursor,
-                None,
-            )?),
+            hotwords: primary,
+            extra_hotwords: None,
+        };
+        let cursor = DecodeCursor::new(blank_id);
+        let mut shadow = ShadowTrack::Watching {
+            extra: secondary,
+            extra_state: 0,
+        };
+        let plain = self.greedy_decode_from(&primary_params, encoded, cursor, Some(&mut shadow))?;
+        let boosted = match shadow.into_fork() {
+            Some(fork_cursor) => {
+                let boosted_params = DecodeParams {
+                    extra_hotwords: Some(secondary),
+                    ..primary_params
+                };
+                Some(self.greedy_decode_from(&boosted_params, encoded, fork_cursor, None)?)
+            }
             None => None,
         };
         Ok((plain, boosted))
@@ -556,10 +590,8 @@ impl DecoderJoint {
 
     fn greedy_decode_from(
         &mut self,
-        config: &TDTModelConfig,
-        suppressed: &[bool],
+        params: &DecodeParams<'_>,
         encoded: &EncodedAudio,
-        hotwords: Option<(&Hotwords, f32)>,
         mut cursor: DecodeCursor,
         mut shadow: Option<&mut ShadowTrack<'_>>,
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
@@ -567,13 +599,7 @@ impl DecoderJoint {
         // encoder_out shape: [batch, encoder_dim, time]
         let encoder_dim = encoder_out.shape()[1];
         let time_steps = encoder_out.shape()[2];
-        let vocab_size = config.vocab_size;
-        let blank_id = vocab_size - 1;
-        let params = DecodeParams {
-            vocab_size,
-            suppressed,
-            hotwords,
-        };
+        let blank_id = params.vocab_size - 1;
 
         // Frame-by-frame RNN-T/TDT greedy decoding
         while cursor.t < time_steps {
@@ -584,8 +610,8 @@ impl DecoderJoint {
                 .map_err(|e| Error::Model(format!("Failed to reshape frame: {e}")))?
                 .to_owned();
 
-            let (token_id, duration_step, alt_token) = self.joint_step(
-                &params,
+            let (token_id, duration_step, divergence) = self.joint_step(
+                params,
                 frame_reshaped,
                 cursor.last_emitted_token,
                 &mut cursor.state,
@@ -601,28 +627,29 @@ impl DecoderJoint {
             );
 
             if token_id != blank_id {
-                if let Some(alt_token) = alt_token
+                if let Some(div) = divergence
                     && let Some(shadow) = shadow.as_deref_mut()
                 {
                     let mut alt_tokens = cursor.tokens.clone();
                     let mut alt_frames = cursor.frame_indices.clone();
                     let mut alt_durations = cursor.durations.clone();
-                    alt_tokens.push(alt_token);
+                    alt_tokens.push(div.token);
                     alt_frames.push(cursor.t);
                     alt_durations.push(duration_step);
-                    shadow.fork = Some(DecodeCursor {
+                    *shadow = ShadowTrack::Forked(Box::new(DecodeCursor {
                         t: next_t,
                         emitted_tokens: next_emitted,
-                        last_emitted_token: alt_token as i32,
+                        last_emitted_token: div.token as i32,
                         state: DecodeState {
                             state_h: cursor.state.state_h.clone(),
                             state_c: cursor.state.state_c.clone(),
-                            hotword_state: shadow.hotword_state,
+                            hotword_state: div.primary_state,
+                            extra_hotword_state: div.extra_state,
                         },
                         tokens: alt_tokens,
                         frame_indices: alt_frames,
                         durations: alt_durations,
-                    });
+                    }));
                 }
                 cursor.tokens.push(token_id);
                 cursor.frame_indices.push(cursor.t);
@@ -671,33 +698,6 @@ fn pick(logits: &[f32], vocab_size: usize, suppressed: &[bool]) -> (usize, usize
     (token_id, duration_step)
 }
 
-/// With hotwords set and `token` not blank, picks the token again with the bonus added.
-/// Blank stays blank, as in NeMo.
-fn boost(
-    hotwords: Option<(&Hotwords, f32)>,
-    logits: &[f32],
-    token: usize,
-    blank: usize,
-    suppressed: &[bool],
-    state: &mut usize,
-) -> usize {
-    match hotwords {
-        Some((hotwords, alpha)) if token != blank => {
-            let non_blank = &logits[..blank.min(logits.len())];
-            let mut boosted = non_blank.to_vec();
-            hotwords.add_bonus(*state, alpha, &mut boosted);
-            match argmax_allowed(&boosted, suppressed) {
-                Some(picked) => {
-                    *state = hotwords.step(*state, picked).1;
-                    picked
-                }
-                None => token,
-            }
-        }
-        _ => token,
-    }
-}
-
 #[cfg(test)]
 fn choose(
     logits: &[f32],
@@ -706,43 +706,95 @@ fn choose(
     hotwords: Option<(&Hotwords, f32)>,
     state: &mut usize,
 ) -> (usize, usize) {
-    let blank_id = vocab_size - 1;
-    let (token_id, duration_step) = pick(logits, vocab_size, suppressed);
-    let token_id = boost(hotwords, logits, token_id, blank_id, suppressed, state);
+    let params = DecodeParams {
+        vocab_size,
+        suppressed,
+        hotwords,
+        extra_hotwords: None,
+    };
+    let mut extra_state = 0;
+    let (token_id, duration_step, _) =
+        choose_with_shadow(logits, &params, state, &mut extra_state, None);
     (token_id, duration_step)
 }
 
+/// Picks the next token and duration, applying `params.hotwords` and optional
+/// `params.extra_hotwords` (layered additively). Blank stays blank, as in NeMo.
 fn choose_with_shadow(
     logits: &[f32],
     params: &DecodeParams<'_>,
     primary_state: &mut usize,
+    extra_state: &mut usize,
     shadow: Option<&mut ShadowTrack<'_>>,
-) -> (usize, usize, Option<usize>) {
+) -> (usize, usize, Option<ShadowDivergence>) {
     let blank_id = params.vocab_size - 1;
     let (raw_token, duration_step) = pick(logits, params.vocab_size, params.suppressed);
-    let token_id = boost(
-        params.hotwords,
-        logits,
-        raw_token,
-        blank_id,
-        params.suppressed,
-        primary_state,
-    );
-    let alt_token = match shadow {
-        Some(shadow) if shadow.fork.is_none() => {
-            let shadow_token = boost(
-                Some(shadow.hotwords),
-                logits,
-                raw_token,
-                blank_id,
-                params.suppressed,
-                &mut shadow.hotword_state,
-            );
-            (shadow_token != token_id).then_some(shadow_token)
+    if raw_token == blank_id {
+        return (blank_id, duration_step, None);
+    }
+
+    let prev_primary_state = *primary_state;
+    let non_blank = &logits[..blank_id.min(logits.len())];
+    let mut base_buf = if params.hotwords.is_some()
+        || params.extra_hotwords.is_some()
+        || matches!(shadow, Some(ShadowTrack::Watching { .. }))
+    {
+        Some(non_blank.to_vec())
+    } else {
+        None
+    };
+
+    if let (Some((hw, alpha)), Some(buf)) = (params.hotwords, base_buf.as_mut()) {
+        hw.add_bonus(prev_primary_state, alpha, buf);
+    }
+
+    if let (Some((extra_hw, extra_alpha)), Some(buf)) = (params.extra_hotwords, base_buf.as_mut()) {
+        extra_hw.add_bonus(*extra_state, extra_alpha, buf);
+        let token_id = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
+        if let Some((hw, _)) = params.hotwords {
+            *primary_state = hw.step(prev_primary_state, token_id).1;
+        }
+        *extra_state = extra_hw.step(*extra_state, token_id).1;
+        return (token_id, duration_step, None);
+    }
+
+    let token_id = match (params.hotwords, base_buf.as_deref()) {
+        (Some((hw, _)), Some(buf)) => {
+            let picked = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
+            *primary_state = hw.step(prev_primary_state, picked).1;
+            picked
+        }
+        _ => raw_token,
+    };
+
+    let divergence = match (shadow, base_buf.as_mut()) {
+        (
+            Some(ShadowTrack::Watching {
+                extra: (extra_hw, extra_alpha),
+                extra_state: shadow_extra_state,
+            }),
+            Some(buf),
+        ) => {
+            extra_hw.add_bonus(*shadow_extra_state, *extra_alpha, buf);
+            let shadow_token = argmax_allowed(buf, params.suppressed).unwrap_or(raw_token);
+            let next_extra_state = extra_hw.step(*shadow_extra_state, shadow_token).1;
+            if shadow_token != token_id {
+                let alt_primary_state = params
+                    .hotwords
+                    .map_or(0, |(hw, _)| hw.step(prev_primary_state, shadow_token).1);
+                Some(ShadowDivergence {
+                    token: shadow_token,
+                    primary_state: alt_primary_state,
+                    extra_state: next_extra_state,
+                })
+            } else {
+                *shadow_extra_state = next_extra_state;
+                None
+            }
         }
         _ => None,
     };
-    (token_id, duration_step, alt_token)
+    (token_id, duration_step, divergence)
 }
 
 #[cfg(test)]
@@ -843,39 +895,88 @@ mod tests {
 
     #[test]
     fn shadow_tracking_reports_none_until_a_token_flips() {
-        let hw = Hotwords::new(&[vec![1, 2]]).unwrap();
+        let primary_hw = Hotwords::new(&[vec![0]]).unwrap();
+        let extra_hw = Hotwords::new(&[vec![1, 2]]).unwrap();
         let params = super::DecodeParams {
             vocab_size: 4,
             suppressed: &[],
-            hotwords: None,
+            hotwords: Some((&primary_hw, 1.0)),
+            extra_hotwords: None,
         };
         let mut primary_state = 0;
-        let mut shadow = super::ShadowTrack {
-            hotwords: (&hw, 1.0),
-            hotword_state: 0,
-            fork: None,
+        let mut extra_state = 0;
+        let mut shadow = super::ShadowTrack::Watching {
+            extra: (&extra_hw, 1.5),
+            extra_state: 0,
         };
+
+        // Primary hotword flips token 0 at 1.0 in BOTH passes -> no shadow divergence.
+        let step0 = [0.6, -0.5, 1.0, 0.0, 0.1, 0.9];
+        assert_eq!(
+            super::choose_with_shadow(
+                &step0,
+                &params,
+                &mut primary_state,
+                &mut extra_state,
+                Some(&mut shadow),
+            ),
+            (0, 1, None)
+        );
+
+        // Primary hotword stays at 1.0 in the shadow pass (0.6 + 1.0 < 1.8), so it
+        // does not falsely flip at extra's 1.5 strength (which would make 2.1 > 1.8).
+        let step0b = [0.6, -0.5, 1.8, 0.0, 0.1, 0.9];
+        assert_eq!(
+            super::choose_with_shadow(
+                &step0b,
+                &params,
+                &mut primary_state,
+                &mut extra_state,
+                Some(&mut shadow),
+            ),
+            (2, 1, None)
+        );
 
         // Token 1 wins without boosting too -> no flip, but shadow trie advances.
         let step1 = [0.2, 5.0, 0.1, 0.0, 0.1, 0.9];
         assert_eq!(
-            super::choose_with_shadow(&step1, &params, &mut primary_state, Some(&mut shadow)),
+            super::choose_with_shadow(
+                &step1,
+                &params,
+                &mut primary_state,
+                &mut extra_state,
+                Some(&mut shadow),
+            ),
             (1, 1, None)
         );
-        assert_ne!(shadow.hotword_state, 0);
+        assert!(matches!(
+            shadow,
+            super::ShadowTrack::Watching { extra_state, .. } if extra_state != 0
+        ));
 
         // Blank stays blank -> no flip.
         let step2 = [0.1, 0.1, 0.1, 5.0, 0.1, 0.9];
         assert_eq!(
-            super::choose_with_shadow(&step2, &params, &mut primary_state, Some(&mut shadow)),
+            super::choose_with_shadow(
+                &step2,
+                &params,
+                &mut primary_state,
+                &mut extra_state,
+                Some(&mut shadow),
+            ),
             (3, 1, None)
         );
 
-        // Token 0 leads plainly, but depth-2 bonus flips winner to token 2.
+        // Token 0 leads under primary, but depth-2 extra bonus flips winner to token 2.
         let step3 = [2.5, 0.1, 1.0, 0.0, 0.9, 0.1];
-        assert_eq!(
-            super::choose_with_shadow(&step3, &params, &mut primary_state, Some(&mut shadow)),
-            (0, 0, Some(2))
+        let (tok, dur, div) = super::choose_with_shadow(
+            &step3,
+            &params,
+            &mut primary_state,
+            &mut extra_state,
+            Some(&mut shadow),
         );
+        assert_eq!((tok, dur), (0, 0));
+        assert_eq!(div.map(|d| d.token), Some(2));
     }
 }
