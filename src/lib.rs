@@ -93,8 +93,10 @@ pub use ort;
 #[cfg(feature = "ort")]
 pub use execution::CoreMLComputeUnits;
 pub use execution::{ExecutionProvider, ModelConfig as ExecutionConfig};
+pub use hotwords::Hotwords;
+pub use model_tdt::EncodedAudio;
 pub use parakeet::Parakeet;
-pub use parakeet_tdt::ParakeetTDT;
+pub use parakeet_tdt::{DecodePair, ParakeetTDT};
 pub use timestamps::TimestampMode;
 pub use transcriber::*;
 

@@ -5,12 +5,19 @@ use crate::decoder_tdt::ParakeetTDTDecoder;
 use crate::error::{Error, Result};
 use crate::execution::ModelConfig as ExecutionConfig;
 use crate::hotwords::Hotwords;
-use crate::model_tdt::ParakeetTDTModel;
+use crate::model_tdt::{EncodedAudio, ParakeetTDTModel};
 use crate::nemotron::SentencePieceVocab;
-use crate::timestamps::{process_timestamps, rebuild_text, TimestampMode};
+use crate::timestamps::{TimestampMode, process_timestamps, rebuild_text};
 use crate::transcriber::Transcriber;
 use crate::vocab::Vocabulary;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct DecodePair {
+    pub primary: TranscriptionResult,
+    /// `None` when `secondary` hotwords changed no tokens.
+    pub secondary: Option<TranscriptionResult>,
+}
 
 /// Parakeet TDT model for multilingual ASR
 pub struct ParakeetTDT {
@@ -133,6 +140,14 @@ impl ParakeetTDT {
         &self.preprocessor_config
     }
 
+    /// Returns `None` when `phrases` contains no encodable tokens.
+    pub fn build_hotwords(&self, phrases: &[&str]) -> Option<Hotwords> {
+        let vocab = self.decoder.vocab();
+        let blank = vocab._blank_id.min(vocab.size());
+        let vocab = SentencePieceVocab::from_bpe_pieces(vocab.id_to_token[..blank].to_vec());
+        Hotwords::from_phrases(phrases, &vocab)
+    }
+
     /// Words or phrases the model should prefer, like names. Casing doesn't matter. `alpha`
     /// sets how strong the boost is, and an empty list turns it off.
     ///
@@ -142,11 +157,81 @@ impl ParakeetTDT {
     /// The boost only changes which token is written. It doesn't change when the model
     /// writes one.
     pub fn set_hotwords(&mut self, phrases: &[&str], alpha: f32) {
-        let vocab = self.decoder.vocab();
-        let blank = vocab._blank_id.min(vocab.size());
-        let vocab = SentencePieceVocab::from_bpe_pieces(vocab.id_to_token[..blank].to_vec());
-        let hotwords = Hotwords::from_phrases(phrases, &vocab);
+        let hotwords = self.build_hotwords(phrases);
         self.model.set_hotwords(hotwords.map(|h| (h, alpha)));
+    }
+
+    pub fn encode_samples(
+        &mut self,
+        audio: Vec<f32>,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<EncodedAudio> {
+        let features = audio::extract_features_with_cache(
+            audio,
+            sample_rate,
+            channels,
+            &self.preprocessor_config,
+            &self.feature_cache,
+        )?;
+        self.model.encode(features)
+    }
+
+    /// Uses only `hotwords` and ignores any configured via [`Self::set_hotwords`].
+    pub fn decode_encoded(
+        &mut self,
+        encoded: &EncodedAudio,
+        hotwords: Option<(&Hotwords, f32)>,
+        mode: Option<TimestampMode>,
+    ) -> Result<TranscriptionResult> {
+        let (tokens, frame_indices, durations) = self.model.decode_encoded(encoded, hotwords)?;
+        self.finish_decode(&tokens, &frame_indices, &durations, mode)
+    }
+
+    /// Decodes `encoded` with `primary` hotwords and forks a second decode with
+    /// `secondary` layered on top only when `secondary` changes a token.
+    /// Overlapping same-sign bonuses take the larger magnitude instead of
+    /// stacking. Ignores hotwords set via [`Self::set_hotwords`].
+    pub fn decode_encoded_pair(
+        &mut self,
+        encoded: &EncodedAudio,
+        primary: Option<(&Hotwords, f32)>,
+        secondary: (&Hotwords, f32),
+        mode: Option<TimestampMode>,
+    ) -> Result<DecodePair> {
+        let ((p_tokens, p_frames, p_durations), secondary_raw) = self
+            .model
+            .decode_encoded_pair(encoded, primary, secondary)?;
+        let primary = self.finish_decode(&p_tokens, &p_frames, &p_durations, mode)?;
+        let secondary = match secondary_raw {
+            Some((s_tokens, s_frames, s_durations)) => {
+                Some(self.finish_decode(&s_tokens, &s_frames, &s_durations, mode)?)
+            }
+            None => None,
+        };
+        Ok(DecodePair { primary, secondary })
+    }
+
+    fn finish_decode(
+        &self,
+        tokens: &[usize],
+        frame_indices: &[usize],
+        durations: &[usize],
+        mode: Option<TimestampMode>,
+    ) -> Result<TranscriptionResult> {
+        let mut result = self.decoder.decode_with_timestamps(
+            tokens,
+            frame_indices,
+            durations,
+            self.preprocessor_config.hop_length,
+            self.preprocessor_config.sampling_rate,
+        )?;
+
+        let mode = mode.unwrap_or(TimestampMode::Tokens);
+        result.tokens = process_timestamps(&result.tokens, mode);
+        result.text = rebuild_text(&result.tokens, mode);
+
+        Ok(result)
     }
 
     /// Constrain decoding to a language's script, such as `"en"`, `"en-US"`, or `"ru"`.
@@ -188,31 +273,9 @@ impl Transcriber for ParakeetTDT {
         channels: u16,
         mode: Option<TimestampMode>,
     ) -> Result<TranscriptionResult> {
-        let features = audio::extract_features_with_cache(
-            audio,
-            sample_rate,
-            channels,
-            &self.preprocessor_config,
-            &self.feature_cache,
-        )?;
-        let (tokens, frame_indices, durations) = self.model.forward(features)?;
-
-        let mut result = self.decoder.decode_with_timestamps(
-            &tokens,
-            &frame_indices,
-            &durations,
-            self.preprocessor_config.hop_length,
-            self.preprocessor_config.sampling_rate,
-        )?;
-
-        // Apply timestamp mode conversion
-        let mode = mode.unwrap_or(TimestampMode::Tokens);
-        result.tokens = process_timestamps(&result.tokens, mode);
-
-        // Rebuild full text from processed tokens
-        result.text = rebuild_text(&result.tokens, mode);
-
-        Ok(result)
+        let encoded = self.encode_samples(audio, sample_rate, channels)?;
+        let (tokens, frame_indices, durations) = self.model.decode_configured(&encoded)?;
+        self.finish_decode(&tokens, &frame_indices, &durations, mode)
     }
 }
 

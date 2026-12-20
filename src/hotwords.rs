@@ -288,8 +288,18 @@ impl Hotwords {
     }
 
     /// Adds the bonus of every token in `state`, times `alpha`, to `logits`.
-    pub fn add_bonus(&self, mut state: usize, alpha: f32, logits: &mut [f32]) {
-        let mut bonus = vec![None::<f32>; logits.len()];
+    pub fn add_bonus(&self, state: usize, alpha: f32, logits: &mut [f32]) {
+        if !alpha.is_finite() || alpha == 0.0 {
+            return;
+        }
+        let bonuses = self.bonuses(state, alpha, logits.len());
+        for (logit, b) in logits.iter_mut().zip(bonuses) {
+            *logit += b;
+        }
+    }
+
+    pub(crate) fn bonuses(&self, mut state: usize, alpha: f32, len: usize) -> Vec<f32> {
+        let mut bonus = vec![None::<f32>; len];
         let mut carried = 0.0f32;
         loop {
             for (&token, &(_, b)) in &self.arcs[state] {
@@ -304,9 +314,10 @@ impl Hotwords {
             carried += weight;
             state = to;
         }
-        for (logit, b) in logits.iter_mut().zip(bonus) {
-            *logit += b.unwrap_or(carried) * alpha;
-        }
+        bonus
+            .into_iter()
+            .map(|b| b.unwrap_or(carried) * alpha)
+            .collect()
     }
 }
 
