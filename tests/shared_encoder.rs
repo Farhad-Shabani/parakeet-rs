@@ -1,3 +1,5 @@
+#![cfg(feature = "ort")]
+
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 use std::path::PathBuf;
 
@@ -32,7 +34,6 @@ fn shared_encoder_decode_matches_transcribe_samples_plain_and_boosted() {
         .transcribe_samples(audio.clone(), 16_000, 1, Some(TimestampMode::Tokens))
         .expect("boosted transcribe_samples");
 
-    // Shared encoder pass must reproduce both decodes identically regardless of set_hotwords.
     let encoded = tdt
         .encode_samples(audio, 16_000, 1)
         .expect("encode_samples");
