@@ -181,6 +181,28 @@ impl ParakeetTDT {
         self.finish_decode(&tokens, &frame_indices, &durations, mode)
     }
 
+    /// Decodes `encoded` with `primary` hotwords and forks a `secondary` decode
+    /// only if `secondary` changes a token. Returns `None` for the second result
+    /// when both decodes are identical.
+    pub fn decode_encoded_pair(
+        &mut self,
+        encoded: &EncodedAudio,
+        primary: Option<(&Hotwords, f32)>,
+        secondary: (&Hotwords, f32),
+        mode: Option<TimestampMode>,
+    ) -> Result<(TranscriptionResult, Option<TranscriptionResult>)> {
+        let ((p_tokens, p_frames, p_durations), boosted) =
+            self.model.decode_encoded_pair(encoded, primary, secondary)?;
+        let plain = self.finish_decode(&p_tokens, &p_frames, &p_durations, mode)?;
+        let boosted = match boosted {
+            Some((b_tokens, b_frames, b_durations)) => {
+                Some(self.finish_decode(&b_tokens, &b_frames, &b_durations, mode)?)
+            }
+            None => None,
+        };
+        Ok((plain, boosted))
+    }
+
     fn finish_decode(
         &self,
         tokens: &[usize],

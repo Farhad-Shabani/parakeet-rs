@@ -33,6 +33,8 @@ pub struct ParakeetTDTModel {
     suppressed: Vec<bool>,
 }
 
+pub type TdtDecodeOutput = (Vec<usize>, Vec<usize>, Vec<usize>);
+
 pub struct EncodedAudio {
     outputs: Array3<f32>,
 }
@@ -253,6 +255,24 @@ impl ParakeetTDTModel {
             .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
     }
 
+    /// Decodes `encoded` with `primary` hotwords and forks a `secondary` decode
+    /// only if `secondary` changes a token. Returns `None` for the second pass
+    /// when both decodes are identical.
+    pub fn decode_encoded_pair(
+        &mut self,
+        encoded: &EncodedAudio,
+        primary: Option<(&Hotwords, f32)>,
+        secondary: (&Hotwords, f32),
+    ) -> Result<(TdtDecodeOutput, Option<TdtDecodeOutput>)> {
+        self.decoder_joint.greedy_decode_pair(
+            &self.config,
+            &self.suppressed,
+            encoded,
+            primary,
+            secondary,
+        )
+    }
+
     pub(crate) fn decode_configured(
         &mut self,
         encoded: &EncodedAudio,
@@ -348,16 +368,80 @@ struct DecodeState {
     hotword_state: usize,
 }
 
+struct DecodeCursor {
+    t: usize,
+    emitted_tokens: usize,
+    last_emitted_token: i32,
+    state: DecodeState,
+    tokens: Vec<usize>,
+    frame_indices: Vec<usize>,
+    durations: Vec<usize>,
+}
+
+impl DecodeCursor {
+    fn new(blank_id: usize) -> Self {
+        Self {
+            t: 0,
+            emitted_tokens: 0,
+            last_emitted_token: blank_id as i32,
+            // States: (num_layers=2, batch=1, hidden_dim=640)
+            state: DecodeState {
+                state_h: Array3::<f32>::zeros((2, 1, 640)),
+                state_c: Array3::<f32>::zeros((2, 1, 640)),
+                hotword_state: 0,
+            },
+            tokens: Vec::new(),
+            frame_indices: Vec::new(),
+            durations: Vec::new(),
+        }
+    }
+
+    fn into_output(self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        (self.tokens, self.frame_indices, self.durations)
+    }
+}
+
+struct ShadowTrack<'a> {
+    hotwords: (&'a Hotwords, f32),
+    hotword_state: usize,
+    fork: Option<DecodeCursor>,
+}
+
+const MAX_TOKENS_PER_STEP: usize = 10;
+
+fn advance_cursor(
+    t: usize,
+    emitted_tokens: usize,
+    token_id: usize,
+    blank_id: usize,
+    duration_step: usize,
+) -> (usize, usize) {
+    let emitted = if token_id != blank_id {
+        emitted_tokens + 1
+    } else {
+        emitted_tokens
+    };
+    if duration_step > 0 {
+        (t + duration_step, 0)
+    } else if token_id == blank_id || emitted >= MAX_TOKENS_PER_STEP {
+        (t + 1, 0)
+    } else {
+        (t, emitted)
+    }
+}
+
 impl DecoderJoint {
-    /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token and
-    /// the duration it predicts, and updates the LSTM state when it emits a token.
+    /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token,
+    /// the predicted duration, and an optional diverged shadow token when `shadow` is active and
+    /// has not yet forked. Updates LSTM state when emitting a non-blank token.
     fn joint_step(
         &mut self,
         params: &DecodeParams<'_>,
         frame: Array3<f32>,
         last_token: i32,
         state: &mut DecodeState,
-    ) -> Result<(usize, usize)> {
+        shadow: Option<&mut ShadowTrack<'_>>,
+    ) -> Result<(usize, usize, Option<usize>)> {
         let blank_id = params.vocab_size - 1;
         match self {
             #[cfg(feature = "ort")]
@@ -378,13 +462,8 @@ impl DecoderJoint {
                 let (_, logits_data) = outputs["outputs"]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| Error::Model(format!("Failed to extract logits: {e}")))?;
-                let (token_id, duration_step) = choose(
-                    logits_data,
-                    params.vocab_size,
-                    params.suppressed,
-                    params.hotwords,
-                    &mut state.hotword_state,
-                );
+                let (token_id, duration_step, alt_token) =
+                    choose_with_shadow(logits_data, params, &mut state.hotword_state, shadow);
 
                 if token_id != blank_id {
                     // Update states when we emit a token
@@ -409,24 +488,19 @@ impl DecoderJoint {
                         .map_err(|e| Error::Model(format!("Failed to update state_c: {e}")))?;
                     }
                 }
-                Ok((token_id, duration_step))
+                Ok((token_id, duration_step, alt_token))
             }
             #[cfg(feature = "burn")]
             DecoderJoint::Burn(decoder) => {
                 let step =
                     decoder.step(frame.view(), last_token, &state.state_h, &state.state_c)?;
-                let (token_id, duration_step) = choose(
-                    &step.logits,
-                    params.vocab_size,
-                    params.suppressed,
-                    params.hotwords,
-                    &mut state.hotword_state,
-                );
+                let (token_id, duration_step, alt_token) =
+                    choose_with_shadow(&step.logits, params, &mut state.hotword_state, shadow);
                 if token_id != blank_id {
                     state.state_h = step.state_h;
                     state.state_c = step.state_c;
                 }
-                Ok((token_id, duration_step))
+                Ok((token_id, duration_step, alt_token))
             }
         }
     }
@@ -438,12 +512,62 @@ impl DecoderJoint {
         encoded: &EncodedAudio,
         hotwords: Option<(&Hotwords, f32)>,
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let blank_id = config.vocab_size - 1;
+        let cursor = DecodeCursor::new(blank_id);
+        self.greedy_decode_from(config, suppressed, encoded, hotwords, cursor, None)
+    }
+
+    fn greedy_decode_pair(
+        &mut self,
+        config: &TDTModelConfig,
+        suppressed: &[bool],
+        encoded: &EncodedAudio,
+        primary: Option<(&Hotwords, f32)>,
+        secondary: (&Hotwords, f32),
+    ) -> Result<(TdtDecodeOutput, Option<TdtDecodeOutput>)> {
+        let blank_id = config.vocab_size - 1;
+        let cursor = DecodeCursor::new(blank_id);
+        let mut shadow = ShadowTrack {
+            hotwords: secondary,
+            hotword_state: 0,
+            fork: None,
+        };
+        let plain = self.greedy_decode_from(
+            config,
+            suppressed,
+            encoded,
+            primary,
+            cursor,
+            Some(&mut shadow),
+        )?;
+        let boosted = match shadow.fork {
+            Some(fork_cursor) => Some(self.greedy_decode_from(
+                config,
+                suppressed,
+                encoded,
+                Some(secondary),
+                fork_cursor,
+                None,
+            )?),
+            None => None,
+        };
+        Ok((plain, boosted))
+    }
+
+    fn greedy_decode_from(
+        &mut self,
+        config: &TDTModelConfig,
+        suppressed: &[bool],
+        encoded: &EncodedAudio,
+        hotwords: Option<(&Hotwords, f32)>,
+        mut cursor: DecodeCursor,
+        mut shadow: Option<&mut ShadowTrack<'_>>,
+    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
         let encoder_out = &encoded.outputs;
         // encoder_out shape: [batch, encoder_dim, time]
         let encoder_dim = encoder_out.shape()[1];
         let time_steps = encoder_out.shape()[2];
         let vocab_size = config.vocab_size;
-        let max_tokens_per_step = 10;
         let blank_id = vocab_size - 1;
         let params = DecodeParams {
             vocab_size,
@@ -451,54 +575,65 @@ impl DecoderJoint {
             hotwords,
         };
 
-        // States: (num_layers=2, batch=1, hidden_dim=640)
-        let mut state = DecodeState {
-            state_h: Array3::<f32>::zeros((2, 1, 640)),
-            state_c: Array3::<f32>::zeros((2, 1, 640)),
-            hotword_state: 0,
-        };
-
-        let mut tokens = Vec::new();
-        let mut frame_indices = Vec::new();
-        let mut durations = Vec::new();
-
-        let mut t = 0;
-        let mut emitted_tokens = 0;
-        let mut last_emitted_token = blank_id as i32;
-
         // Frame-by-frame RNN-T/TDT greedy decoding
-        while t < time_steps {
+        while cursor.t < time_steps {
             // Get single encoder frame: slice [0, :, t] and reshape to [1, encoder_dim, 1]
-            let frame = encoder_out.slice(ndarray::s![0, .., t]).to_owned();
+            let frame = encoder_out.slice(ndarray::s![0, .., cursor.t]).to_owned();
             let frame_reshaped = frame
                 .to_shape((1, encoder_dim, 1))
                 .map_err(|e| Error::Model(format!("Failed to reshape frame: {e}")))?
                 .to_owned();
 
-            // Run decoder_joint
-            let (token_id, duration_step) =
-                self.joint_step(&params, frame_reshaped, last_emitted_token, &mut state)?;
+            let (token_id, duration_step, alt_token) = self.joint_step(
+                &params,
+                frame_reshaped,
+                cursor.last_emitted_token,
+                &mut cursor.state,
+                shadow.as_deref_mut(),
+            )?;
 
-            // Check if blank token
+            let (next_t, next_emitted) = advance_cursor(
+                cursor.t,
+                cursor.emitted_tokens,
+                token_id,
+                blank_id,
+                duration_step,
+            );
+
             if token_id != blank_id {
-                tokens.push(token_id);
-                frame_indices.push(t);
-                durations.push(duration_step);
-                last_emitted_token = token_id as i32;
-                emitted_tokens += 1;
+                if let Some(alt_token) = alt_token
+                    && let Some(shadow) = shadow.as_deref_mut()
+                {
+                    let mut alt_tokens = cursor.tokens.clone();
+                    let mut alt_frames = cursor.frame_indices.clone();
+                    let mut alt_durations = cursor.durations.clone();
+                    alt_tokens.push(alt_token);
+                    alt_frames.push(cursor.t);
+                    alt_durations.push(duration_step);
+                    shadow.fork = Some(DecodeCursor {
+                        t: next_t,
+                        emitted_tokens: next_emitted,
+                        last_emitted_token: alt_token as i32,
+                        state: DecodeState {
+                            state_h: cursor.state.state_h.clone(),
+                            state_c: cursor.state.state_c.clone(),
+                            hotword_state: shadow.hotword_state,
+                        },
+                        tokens: alt_tokens,
+                        frame_indices: alt_frames,
+                        durations: alt_durations,
+                    });
+                }
+                cursor.tokens.push(token_id);
+                cursor.frame_indices.push(cursor.t);
+                cursor.durations.push(duration_step);
+                cursor.last_emitted_token = token_id as i32;
             }
-            // When duration > 0, skip frames according to duration prediction
-            // Otherwise advance by 1 on blank or when max tokens reached
-            if duration_step > 0 {
-                t += duration_step;
-                emitted_tokens = 0;
-            } else if token_id == blank_id || emitted_tokens >= max_tokens_per_step {
-                t += 1;
-                emitted_tokens = 0;
-            }
+            cursor.t = next_t;
+            cursor.emitted_tokens = next_emitted;
         }
 
-        Ok((tokens, frame_indices, durations))
+        Ok(cursor.into_output())
     }
 }
 
@@ -563,6 +698,7 @@ fn boost(
     }
 }
 
+#[cfg(test)]
 fn choose(
     logits: &[f32],
     vocab_size: usize,
@@ -574,6 +710,39 @@ fn choose(
     let (token_id, duration_step) = pick(logits, vocab_size, suppressed);
     let token_id = boost(hotwords, logits, token_id, blank_id, suppressed, state);
     (token_id, duration_step)
+}
+
+fn choose_with_shadow(
+    logits: &[f32],
+    params: &DecodeParams<'_>,
+    primary_state: &mut usize,
+    shadow: Option<&mut ShadowTrack<'_>>,
+) -> (usize, usize, Option<usize>) {
+    let blank_id = params.vocab_size - 1;
+    let (raw_token, duration_step) = pick(logits, params.vocab_size, params.suppressed);
+    let token_id = boost(
+        params.hotwords,
+        logits,
+        raw_token,
+        blank_id,
+        params.suppressed,
+        primary_state,
+    );
+    let alt_token = match shadow {
+        Some(shadow) if shadow.fork.is_none() => {
+            let shadow_token = boost(
+                Some(shadow.hotwords),
+                logits,
+                raw_token,
+                blank_id,
+                params.suppressed,
+                &mut shadow.hotword_state,
+            );
+            (shadow_token != token_id).then_some(shadow_token)
+        }
+        _ => None,
+    };
+    (token_id, duration_step, alt_token)
 }
 
 #[cfg(test)]
@@ -670,5 +839,43 @@ mod tests {
         };
         let rendered = format!("{encoded:?}");
         assert!(rendered.contains("frames: 7"), "{rendered}");
+    }
+
+    #[test]
+    fn shadow_tracking_reports_none_until_a_token_flips() {
+        let hw = Hotwords::new(&[vec![1, 2]]).unwrap();
+        let params = super::DecodeParams {
+            vocab_size: 4,
+            suppressed: &[],
+            hotwords: None,
+        };
+        let mut primary_state = 0;
+        let mut shadow = super::ShadowTrack {
+            hotwords: (&hw, 1.0),
+            hotword_state: 0,
+            fork: None,
+        };
+
+        // Token 1 wins without boosting too -> no flip, but shadow trie advances.
+        let step1 = [0.2, 5.0, 0.1, 0.0, 0.1, 0.9];
+        assert_eq!(
+            super::choose_with_shadow(&step1, &params, &mut primary_state, Some(&mut shadow)),
+            (1, 1, None)
+        );
+        assert_ne!(shadow.hotword_state, 0);
+
+        // Blank stays blank -> no flip.
+        let step2 = [0.1, 0.1, 0.1, 5.0, 0.1, 0.9];
+        assert_eq!(
+            super::choose_with_shadow(&step2, &params, &mut primary_state, Some(&mut shadow)),
+            (3, 1, None)
+        );
+
+        // Token 0 leads plainly, but depth-2 bonus flips winner to token 2.
+        let step3 = [2.5, 0.1, 1.0, 0.0, 0.9, 0.1];
+        assert_eq!(
+            super::choose_with_shadow(&step3, &params, &mut primary_state, Some(&mut shadow)),
+            (0, 0, Some(2))
+        );
     }
 }
