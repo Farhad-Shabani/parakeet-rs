@@ -12,11 +12,10 @@ use crate::transcriber::Transcriber;
 use crate::vocab::Vocabulary;
 use std::path::{Path, PathBuf};
 
-/// Primary and optional secondary results from [`ParakeetTDT::decode_encoded_pair`].
 #[derive(Debug, Clone)]
 pub struct DecodePair {
     pub primary: TranscriptionResult,
-    /// `None` when `secondary` hotwords produced the exact same tokens as `primary`.
+    /// `None` when `secondary` hotwords changed no tokens.
     pub secondary: Option<TranscriptionResult>,
 }
 
@@ -190,9 +189,9 @@ impl ParakeetTDT {
     }
 
     /// Decodes `encoded` with `primary` hotwords and forks a second decode with
-    /// `secondary` layered on top of `primary` only if `secondary` changes a
-    /// token. Overlapping tokens take the stronger bonus rather than stacking
-    /// both weights. Ignores any hotwords configured via [`Self::set_hotwords`].
+    /// `secondary` layered on top only when `secondary` changes a token.
+    /// Overlapping same-sign bonuses take the larger magnitude instead of
+    /// stacking. Ignores hotwords set via [`Self::set_hotwords`].
     pub fn decode_encoded_pair(
         &mut self,
         encoded: &EncodedAudio,

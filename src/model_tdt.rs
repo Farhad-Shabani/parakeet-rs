@@ -245,7 +245,6 @@ impl ParakeetTDTModel {
         Ok(EncodedAudio { outputs })
     }
 
-    /// Uses only `hotwords` and ignores any configured via [`Self::set_hotwords`].
     pub fn decode_encoded(
         &mut self,
         encoded: &EncodedAudio,
@@ -255,9 +254,6 @@ impl ParakeetTDTModel {
             .greedy_decode(&self.config, &self.suppressed, encoded, hotwords)
     }
 
-    /// Decodes `encoded` with `primary` hotwords and forks a second decode with
-    /// `secondary` layered on top of `primary` only if `secondary` changes a
-    /// token. Returns `None` for the second pass when both decodes are identical.
     pub fn decode_encoded_pair(
         &mut self,
         encoded: &EncodedAudio,
@@ -467,9 +463,6 @@ fn advance_cursor(
 }
 
 impl DecoderJoint {
-    /// Run the decoder/joint for one encoder frame `[1, encoder_dim, 1]`: returns the token,
-    /// the predicted duration, and an optional diverged secondary token when `state.bias` is
-    /// watching. Updates LSTM state when emitting a non-blank token.
     fn joint_step<'a>(
         &mut self,
         params: &DecodeParams<'_>,
@@ -757,7 +750,7 @@ fn pick_with_bonuses(
     best.map_or(fallback, |(idx, _)| idx)
 }
 
-/// Picks the next token and duration under `bias`. Blank stays blank, as in NeMo.
+// Blank stays blank, matching NeMo.
 fn choose_token<'a>(
     logits: &[f32],
     params: &DecodeParams<'_>,
@@ -933,19 +926,16 @@ mod tests {
             secondary: super::BiasLayer::new(&secondary_hw, 1.5).unwrap(),
         };
 
-        // Primary hotword flips token 0 at 1.0 in both passes -> no fork.
         let step0 = [0.6, -0.5, 1.0, 0.0, 0.1, 0.9];
         let (tok, dur, fork) = super::choose_token(&step0, &params, &mut bias);
         assert_eq!((tok, dur), (0, 1));
         assert!(fork.is_none());
 
-        // Primary stays at 1.0 in secondary pass (0.6 + 1.0 < 1.8) -> no fork.
         let step0b = [0.6, -0.5, 1.8, 0.0, 0.1, 0.9];
         let (tok, dur, fork) = super::choose_token(&step0b, &params, &mut bias);
         assert_eq!((tok, dur), (2, 1));
         assert!(fork.is_none());
 
-        // Token 1 wins without boosting -> no fork, secondary trie advances.
         let step1 = [0.2, 5.0, 0.1, 0.0, 0.1, 0.9];
         let (tok, dur, fork) = super::choose_token(&step1, &params, &mut bias);
         assert_eq!((tok, dur), (1, 1));
@@ -955,13 +945,11 @@ mod tests {
             super::Bias::Watching { secondary, .. } if secondary.state != 0
         ));
 
-        // Blank stays blank -> no fork.
         let step2 = [0.1, 0.1, 0.1, 5.0, 0.1, 0.9];
         let (tok, dur, fork) = super::choose_token(&step2, &params, &mut bias);
         assert_eq!((tok, dur), (3, 1));
         assert!(fork.is_none());
 
-        // Depth-2 secondary bonus flips token 0 -> token 2 and downgrades watching to single.
         let step3 = [2.5, 0.1, 1.0, 0.0, 0.9, 0.1];
         let (tok, dur, fork) = super::choose_token(&step3, &params, &mut bias);
         assert_eq!((tok, dur), (0, 0));
@@ -969,7 +957,6 @@ mod tests {
         assert!(matches!(bias, super::Bias::Single(_)));
         assert!(matches!(forked_bias, super::Bias::Layered { .. }));
 
-        // Layered pass keeps boosting primary tokens too.
         let step4 = [0.6, -0.5, 1.0, 0.0, 0.1, 0.9];
         let (tok, dur, fork) = super::choose_token(&step4, &params, &mut forked_bias);
         assert_eq!((tok, dur), (0, 1));
@@ -989,12 +976,10 @@ mod tests {
             secondary: super::BiasLayer::new(&secondary_hw, 1.5).unwrap(),
         };
 
-        // Token 0 gets max(1.0, 1.5) = 1.5, not 1.0 + 1.5 = 2.5, so 0.0 + 1.5 < 2.0.
         let logits = [0.0, 2.0, -1.0, -5.0, 0.1, 0.9];
         let (tok, _, _) = super::choose_token(&logits, &params, &mut bias);
         assert_eq!(tok, 1);
 
-        // Non-finite alpha is treated as disabled rather than poisoning argmax.
         assert!(super::BiasLayer::new(&primary_hw, f32::NAN).is_none());
         assert!(super::BiasLayer::new(&primary_hw, f32::INFINITY).is_none());
     }
