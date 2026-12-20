@@ -379,7 +379,7 @@ impl<'a> BiasLayer<'a> {
     }
 
     fn advance(&mut self, token: usize) {
-        self.state = self.hotwords.step(self.state, token).1;
+        *self = self.stepped(token);
     }
 
     fn stepped(&self, token: usize) -> Self {
@@ -440,10 +440,6 @@ impl<'a> DecodeCursor<'a> {
             frame_indices: Vec::new(),
             durations: Vec::new(),
         }
-    }
-
-    fn into_output(self) -> TdtDecodeOutput {
-        (self.tokens, self.frame_indices, self.durations)
     }
 }
 
@@ -578,20 +574,15 @@ impl DecoderJoint {
             suppressed,
         };
         let primary_layer = primary.and_then(|(hw, alpha)| BiasLayer::new(hw, alpha));
-        let Some(secondary_layer) = BiasLayer::new(secondary.0, secondary.1) else {
-            let bias = primary_layer.map_or(Bias::None, Bias::Single);
-            let (primary_out, _) =
-                self.greedy_decode_from(&params, encoded, DecodeCursor::new(blank_id, bias))?;
-            return Ok((primary_out, None));
-        };
-        let cursor = DecodeCursor::new(
-            blank_id,
-            Bias::Watching {
+        let bias = match BiasLayer::new(secondary.0, secondary.1) {
+            Some(secondary) => Bias::Watching {
                 primary: primary_layer,
-                secondary: secondary_layer,
+                secondary,
             },
-        );
-        let (primary_out, fork_cursor) = self.greedy_decode_from(&params, encoded, cursor)?;
+            None => primary_layer.map_or(Bias::None, Bias::Single),
+        };
+        let (primary_out, fork_cursor) =
+            self.greedy_decode_from(&params, encoded, DecodeCursor::new(blank_id, bias))?;
         let secondary_out = match fork_cursor {
             Some(fork) => Some(self.greedy_decode_from(&params, encoded, *fork)?.0),
             None => None,
@@ -667,7 +658,10 @@ impl DecoderJoint {
             cursor.emitted_tokens = next_emitted;
         }
 
-        Ok((cursor.into_output(), fork))
+        Ok((
+            (cursor.tokens, cursor.frame_indices, cursor.durations),
+            fork,
+        ))
     }
 }
 
@@ -732,13 +726,15 @@ fn choose(
     (token_id, duration_step)
 }
 
-fn combine_bonus(primary: f32, secondary: f32) -> f32 {
-    if primary > 0.0 && secondary > 0.0 {
-        primary.max(secondary)
-    } else if primary < 0.0 && secondary < 0.0 {
-        primary.min(secondary)
-    } else {
-        primary + secondary
+fn combine_bonuses(secondary: &mut [f32], primary: &[f32]) {
+    for (sec, &pri) in secondary.iter_mut().zip(primary) {
+        *sec = if pri > 0.0 && *sec > 0.0 {
+            pri.max(*sec)
+        } else if pri < 0.0 && *sec < 0.0 {
+            pri.min(*sec)
+        } else {
+            pri + *sec
+        };
     }
 }
 
@@ -759,21 +755,6 @@ fn pick_with_bonuses(
         }
     }
     best.map_or(fallback, |(idx, _)| idx)
-}
-
-fn layered_bonuses(
-    primary: Option<BiasLayer<'_>>,
-    secondary: BiasLayer<'_>,
-    len: usize,
-) -> Vec<f32> {
-    let mut secondary_bonuses = secondary.bonuses(len);
-    if let Some(primary) = primary {
-        let primary_bonuses = primary.bonuses(len);
-        for (sec, pri) in secondary_bonuses.iter_mut().zip(primary_bonuses) {
-            *sec = combine_bonus(pri, *sec);
-        }
-    }
-    secondary_bonuses
 }
 
 /// Picks the next token and duration under `bias`. Blank stays blank, as in NeMo.
@@ -798,7 +779,10 @@ fn choose_token<'a>(
             (token_id, duration_step, None)
         }
         Bias::Layered { primary, secondary } => {
-            let bonuses = layered_bonuses(*primary, *secondary, non_blank.len());
+            let mut bonuses = secondary.bonuses(non_blank.len());
+            if let Some(primary) = primary {
+                combine_bonuses(&mut bonuses, &primary.bonuses(non_blank.len()));
+            }
             let token_id = pick_with_bonuses(non_blank, &bonuses, params.suppressed, raw_token);
             if let Some(primary) = primary {
                 primary.advance(token_id);
@@ -818,9 +802,7 @@ fn choose_token<'a>(
             };
             let mut combined = secondary.bonuses(non_blank.len());
             if let Some(primary_bonuses) = primary_bonuses {
-                for (sec, pri) in combined.iter_mut().zip(primary_bonuses) {
-                    *sec = combine_bonus(pri, *sec);
-                }
+                combine_bonuses(&mut combined, &primary_bonuses);
             }
             let secondary_token =
                 pick_with_bonuses(non_blank, &combined, params.suppressed, raw_token);
