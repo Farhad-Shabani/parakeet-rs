@@ -1,3 +1,5 @@
+#[cfg(feature = "ort")]
+use std::borrow::Cow;
 use std::fmt;
 #[cfg(feature = "ort")]
 use std::path::{Path, PathBuf};
@@ -128,6 +130,9 @@ pub struct ModelConfig {
     /// providers; burn providers don't use it.
     #[cfg(feature = "ort")]
     pub environment: Option<Environment>,
+    /// See [`ModelConfig::with_graph`].
+    #[cfg(feature = "ort")]
+    pub graph: Option<Cow<'static, [u8]>>,
 }
 
 impl fmt::Debug for ModelConfig {
@@ -147,7 +152,8 @@ impl fmt::Debug for ModelConfig {
         )
         .field("coreml_cache_dir", &self.coreml_cache_dir)
         .field("coreml_compute_units", &self.coreml_compute_units)
-        .field("environment", &self.environment);
+        .field("environment", &self.environment)
+        .field("graph_bytes", &self.graph.as_ref().map(|graph| graph.len()));
         s.finish()
     }
 }
@@ -166,6 +172,8 @@ impl Default for ModelConfig {
             coreml_compute_units: CoreMLComputeUnits::default(),
             #[cfg(feature = "ort")]
             environment: None,
+            #[cfg(feature = "ort")]
+            graph: None,
         }
     }
 }
@@ -221,6 +229,14 @@ impl ModelConfig {
         self
     }
 
+    /// Run `graph`, a serialized ONNX model, in place of the one in the model file. Weights
+    /// it stores externally are still read from that file's folder.
+    #[cfg(feature = "ort")]
+    pub fn with_graph(mut self, graph: impl Into<Cow<'static, [u8]>>) -> Self {
+        self.graph = Some(graph.into());
+        self
+    }
+
     /// Build a session for `path` under this configuration.
     #[cfg(feature = "ort")]
     pub fn build_session(&self, path: &Path) -> Result<Session> {
@@ -234,7 +250,21 @@ impl ModelConfig {
         };
         let builder = Session::builder(environment)?;
         let mut builder = self.apply_to_session_builder(builder)?;
-        Ok(builder.commit_from_file(path)?)
+        let Some(graph) = &self.graph else {
+            return Ok(builder.commit_from_file(path)?);
+        };
+        let folder = path.parent().and_then(Path::to_str).ok_or_else(|| {
+            crate::error::Error::Config(format!(
+                "the folder of {} is not valid UTF-8",
+                path.display()
+            ))
+        })?;
+        Ok(builder
+            .with_config_entry(
+                "session.model_external_initializers_file_folder_path",
+                folder,
+            )?
+            .commit_from_memory(graph)?)
     }
 
     #[cfg(feature = "ort")]
@@ -353,5 +383,20 @@ mod tests {
             .build_session(Path::new("missing.onnx"))
             .unwrap_err();
         assert!(err.to_string().contains("with_environment"), "{err}");
+    }
+
+    #[test]
+    fn a_given_graph_replaces_the_file_and_reads_weights_beside_it() {
+        let folder = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"));
+        let mut session = ModelConfig::new()
+            .with_environment(ort::init().build().unwrap())
+            .with_graph(include_bytes!("../tests/fixtures/external_add.onnx").as_slice())
+            .build_session(&folder.join("missing.onnx"))
+            .unwrap();
+
+        let x = ort::value::Tensor::from_array(([4_usize], vec![1.0_f32; 4])).unwrap();
+        let outputs = session.run(ort::inputs!["x" => x]).unwrap();
+        let (_, y) = outputs[0].try_extract_tensor::<f32>().unwrap();
+        assert_eq!(y, [11.0, 21.0, 31.0, 41.0]);
     }
 }
