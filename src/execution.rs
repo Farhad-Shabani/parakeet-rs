@@ -1,5 +1,3 @@
-#[cfg(feature = "ort")]
-use std::borrow::Cow;
 use std::fmt;
 #[cfg(feature = "ort")]
 use std::path::{Path, PathBuf};
@@ -130,9 +128,9 @@ pub struct ModelConfig {
     /// providers; burn providers don't use it.
     #[cfg(feature = "ort")]
     pub environment: Option<Environment>,
-    /// See [`ModelConfig::with_graph`].
+    /// A graph and the name of the file it replaces. See [`ModelConfig::with_graph`].
     #[cfg(feature = "ort")]
-    pub graph: Option<Cow<'static, [u8]>>,
+    graph: Option<(&'static str, &'static [u8])>,
 }
 
 impl fmt::Debug for ModelConfig {
@@ -153,7 +151,7 @@ impl fmt::Debug for ModelConfig {
         .field("coreml_cache_dir", &self.coreml_cache_dir)
         .field("coreml_compute_units", &self.coreml_compute_units)
         .field("environment", &self.environment)
-        .field("graph_bytes", &self.graph.as_ref().map(|graph| graph.len()));
+        .field("graph", &self.graph.map(|(file_name, _)| file_name));
         s.finish()
     }
 }
@@ -229,11 +227,12 @@ impl ModelConfig {
         self
     }
 
-    /// Run `graph`, a serialized ONNX model, in place of the one in the model file. Weights
-    /// it stores externally are still read from that file's folder.
+    /// Run `graph`, a serialized ONNX model, in place of the model file named `file_name`. A
+    /// model's other files load as usual. Weights the graph stores externally are still read
+    /// from that file's folder.
     #[cfg(feature = "ort")]
-    pub fn with_graph(mut self, graph: impl Into<Cow<'static, [u8]>>) -> Self {
-        self.graph = Some(graph.into());
+    pub fn with_graph(mut self, file_name: &'static str, graph: &'static [u8]) -> Self {
+        self.graph = Some((file_name, graph));
         self
     }
 
@@ -250,7 +249,8 @@ impl ModelConfig {
         };
         let builder = Session::builder(environment)?;
         let mut builder = self.apply_to_session_builder(builder)?;
-        let Some(graph) = &self.graph else {
+        let replaces = |file_name: &str| path.file_name().is_some_and(|name| name == file_name);
+        let Some((_, graph)) = self.graph.filter(|(file_name, _)| replaces(file_name)) else {
             return Ok(builder.commit_from_file(path)?);
         };
         let folder = path.parent().and_then(Path::to_str).ok_or_else(|| {
@@ -385,18 +385,32 @@ mod tests {
         assert!(err.to_string().contains("with_environment"), "{err}");
     }
 
+    const EXTERNAL_ADD: &[u8] = include_bytes!("../tests/fixtures/external_add.onnx");
+
+    fn fixtures() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+    }
+
     #[test]
     fn a_given_graph_replaces_the_file_and_reads_weights_beside_it() {
-        let folder = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"));
         let mut session = ModelConfig::new()
             .with_environment(ort::init().build().unwrap())
-            .with_graph(include_bytes!("../tests/fixtures/external_add.onnx").as_slice())
-            .build_session(&folder.join("missing.onnx"))
+            .with_graph("missing.onnx", EXTERNAL_ADD)
+            .build_session(&fixtures().join("missing.onnx"))
             .unwrap();
 
         let x = ort::value::Tensor::from_array(([4_usize], vec![1.0_f32; 4])).unwrap();
         let outputs = session.run(ort::inputs!["x" => x]).unwrap();
         let (_, y) = outputs[0].try_extract_tensor::<f32>().unwrap();
         assert_eq!(y, [11.0, 21.0, 31.0, 41.0]);
+    }
+
+    #[test]
+    fn a_given_graph_leaves_other_files_alone() {
+        ModelConfig::new()
+            .with_environment(ort::init().build().unwrap())
+            .with_graph("encoder.onnx", b"not a graph")
+            .build_session(&fixtures().join("external_add.onnx"))
+            .unwrap();
     }
 }
