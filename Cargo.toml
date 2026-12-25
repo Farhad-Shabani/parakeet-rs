@@ -1,6 +1,6 @@
 [package]
 name = "aria-parakeet"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["altunenes"]
 description = "Aria's fork of parakeet-rs, published only for Aria's crates. Use parakeet-rs instead."
