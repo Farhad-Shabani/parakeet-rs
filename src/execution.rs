@@ -387,8 +387,6 @@ mod tests {
         assert!(err.to_string().contains("with_environment"), "{err}");
     }
 
-    const EXTERNAL_ADD: &[u8] = include_bytes!("../tests/fixtures/external_add.onnx");
-
     fn fixtures() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
     }
@@ -397,7 +395,10 @@ mod tests {
     fn a_given_graph_replaces_the_file_and_reads_weights_beside_it() {
         let mut session = ModelConfig::new()
             .with_environment(ort::init().build().unwrap())
-            .with_graph("missing.onnx", EXTERNAL_ADD)
+            .with_graph(
+                "missing.onnx",
+                include_bytes!("../tests/fixtures/external_add.onnx"),
+            )
             .build_session(&fixtures().join("missing.onnx"))
             .unwrap();
 
