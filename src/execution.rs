@@ -249,8 +249,10 @@ impl ModelConfig {
         };
         let builder = Session::builder(environment)?;
         let mut builder = self.apply_to_session_builder(builder)?;
-        let replaces = |file_name: &str| path.file_name().is_some_and(|name| name == file_name);
-        let Some((_, graph)) = self.graph.filter(|(file_name, _)| replaces(file_name)) else {
+        let replacement = self
+            .graph
+            .filter(|(file_name, _)| path.file_name().is_some_and(|name| name == *file_name));
+        let Some((_, graph)) = replacement else {
             return Ok(builder.commit_from_file(path)?);
         };
         let folder = path.parent().and_then(Path::to_str).ok_or_else(|| {
