@@ -128,7 +128,6 @@ pub struct ModelConfig {
     /// providers; burn providers don't use it.
     #[cfg(feature = "ort")]
     pub environment: Option<Environment>,
-    /// A graph and the name of the file it replaces. See [`ModelConfig::with_graph`].
     #[cfg(feature = "ort")]
     graph: Option<(&'static str, &'static [u8])>,
 }
